@@ -1,0 +1,520 @@
+//! Everything in the world that isn't the player: the blocks, put back as they were when a run starts over,
+//! and the mobs, which are recorded the first time they are met and take the same path ever after.
+use crate::game::{dim_named, put_nbt, take_nbt};
+use crate::model::*;
+use mod_api::*;
+use std::collections::{HashMap, HashSet};
+use std::io::Write;
+use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+/// Dimension and chunk.
+pub type Key = (u8, i32, i32);
+pub fn chunk_of(dim: u8, pos: [i32; 3]) -> Key {
+    (dim, pos[0] >> 4, pos[2] >> 4)
+}
+pub fn block_at(p: [f64; 3]) -> [i32; 3] {
+    p.map(|v| v.floor() as i32)
+}
+
+pub struct Change<S = BlockState> {
+    pub dim: u8,
+    pub pos: [i32; 3],
+    pub old: S,
+    pub data: Option<Compound>,
+}
+/// Every block that changed since the last look, whoever did it. Apart from the mod's state, as copies change
+/// blocks while that is locked.
+pub static CHANGES: Mutex<Vec<Change>> = Mutex::new(Vec::new());
+/// Whether a loop runs, so changes are worth keeping.
+pub static LISTEN: AtomicBool = AtomicBool::new(false);
+/// Blocks are being put back: not a change.
+static QUIET: AtomicBool = AtomicBool::new(false);
+/// The mod itself is making an entity: let it in.
+pub static SUMMONING: AtomicBool = AtomicBool::new(false);
+
+pub fn changed(change: impl FnOnce() -> Option<Change>) {
+    if LISTEN.load(Relaxed) && !QUIET.load(Relaxed)
+        && let Some(c) = change()
+        && let Ok(mut all) = CHANGES.lock()
+    {
+        all.push(c);
+    }
+}
+
+pub fn summon(host: &mut dyn ServerHost, dim: u8, kind: &str, pos: [f64; 3], nbt: Compound) -> Option<EntityRef> {
+    SUMMONING.store(true, Relaxed);
+    let id = host.summon(DIMS[usize::from(dim)], kind, pos, nbt);
+    SUMMONING.store(false, Relaxed);
+    host.entity(id?)
+}
+
+type Block<S> = (S, Option<Compound>);
+
+/// What each block that ever changed was when the loop began.
+pub struct Undo<S = BlockState> {
+    base: HashMap<Key, HashMap<[i32; 3], Block<S>>>,
+    /// Chunks changed since they were last put back.
+    dirty: HashSet<Key>,
+    /// Chunks waiting to be put back: those not loaded wait until they are.
+    due: HashSet<Key>,
+    unsaved: Vec<(u8, [i32; 3])>,
+}
+
+const MAGIC: &[u8; 8] = b"ECHUNDO1";
+
+impl<S> Default for Undo<S> {
+    fn default() -> Self {
+        Self { base: HashMap::new(), dirty: HashSet::new(), due: HashSet::new(), unsaved: Vec::new() }
+    }
+}
+impl<S> Undo<S> {
+    pub fn knows(&self, dim: u8, pos: [i32; 3]) -> bool {
+        self.base.get(&chunk_of(dim, pos)).is_some_and(|c| c.contains_key(&pos))
+    }
+    pub fn note(&mut self, c: Change<S>) {
+        let key = chunk_of(c.dim, c.pos);
+        self.dirty.insert(key);
+        if let std::collections::hash_map::Entry::Vacant(e) = self.base.entry(key).or_default().entry(c.pos) {
+            e.insert((c.old, c.data));
+            self.unsaved.push((c.dim, c.pos));
+        }
+    }
+    /// From here every changed chunk goes back to how it was.
+    fn turn_back(&mut self) {
+        self.due.extend(self.dirty.drain());
+    }
+    pub fn waits(&self, key: Key) -> bool {
+        self.due.contains(&key)
+    }
+}
+
+impl Undo {
+    pub fn drain(&mut self) {
+        let all = CHANGES.lock().map(|mut c| std::mem::take(&mut *c)).unwrap_or_default();
+        for c in all { self.note(c) }
+    }
+    pub fn rewind(&mut self) {
+        self.drain();
+        self.turn_back();
+    }
+    /// Whether a loaded chunk of `level` still has to be put back.
+    pub fn busy(&self, host: &dyn ServerHost, level: LevelRef, dim: u8) -> bool {
+        self.due.iter().any(|k| k.0 == dim && level.is_loaded(host, [k.1 * 16, 64, k.2 * 16]))
+    }
+    /// Puts back the loaded chunks of the level in place, some thousands of blocks a tick.
+    pub fn put_back(&mut self, host: &mut dyn ServerHost, level: LevelRef, dim: u8) {
+        let ready: Vec<Key> = self.due.iter().copied()
+            .filter(|k| k.0 == dim && level.is_loaded(host, [k.1 * 16, 64, k.2 * 16])).collect();
+        let flags = BlockUpdateFlags::CLIENTS | BlockUpdateFlags::KNOWN_SHAPE | BlockUpdateFlags::SUPPRESS_DROPS
+            | BlockUpdateFlags::SKIP_BLOCK_ENTITY_SIDE_EFFECTS | BlockUpdateFlags::SKIP_ON_PLACE;
+        let mut budget = 6000i32;
+        QUIET.store(true, Relaxed);
+        for key in ready {
+            if budget <= 0 { break }
+            for (pos, (state, data)) in self.base.get(&key).into_iter().flatten() {
+                budget -= 1;
+                if level.block_state(host, *pos) != Some(*state) {
+                    let _ = level.set_block(host, *pos, *state, flags);
+                }
+                if let Some(data) = data
+                    && let Some(b) = host.block_entity(level, *pos)
+                {
+                    let _ = b.replace_data(host, data.clone());
+                }
+            }
+            self.due.remove(&key);
+        }
+        QUIET.store(false, Relaxed);
+    }
+
+    /// Adds what is new to the file: the world keeps its changes when the game closes, so this must too.
+    pub fn save(&mut self, host: &dyn Host, path: &Path) -> std::io::Result<()> {
+        self.drain();
+        if self.unsaved.is_empty() { return Ok(()) }
+        let mut o = Out::default();
+        for (dim, pos) in &self.unsaved {
+            let Some((state, data)) = self.base.get(&chunk_of(*dim, *pos)).and_then(|c| c.get(pos)) else { continue };
+            let Some(name) = host.block_state_string(*state) else { continue };
+            let mut one = Out::default();
+            one.u8(*dim);
+            one.i32s(*pos);
+            one.str(&name);
+            if let Some(d) = data { put_nbt(&mut one, &Tag::Compound(d.clone())) }
+            o.bytes(&one.0);
+        }
+        let new = !path.exists();
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+        if new { f.write_all(MAGIC)? }
+        f.write_all(&o.0)?;
+        self.unsaved.clear();
+        Ok(())
+    }
+    pub fn load(host: &dyn Host, path: &Path) -> Self {
+        let mut u = Self::default();
+        let bytes = std::fs::read(path).unwrap_or_default();
+        let mut i = In(bytes.strip_prefix(MAGIC.as_slice()).unwrap_or_default());
+        let mut states: HashMap<String, Option<BlockState>> = HashMap::new();
+        while let Some(one) = i.bytes() {
+            let mut one = In(one);
+            let (Some(dim), Some(pos), Some(name)) = (one.u8(), one.i32s(), one.str()) else { break };
+            let Some(old) = *states.entry(name).or_insert_with_key(|n| host.block_state_id(n)) else { continue };
+            let data = match take_nbt(&mut one, 0) { Some(Tag::Compound(c)) => Some(c), _ => None };
+            u.note(Change { dim, pos, old, data });
+        }
+        u.unsaved.clear();
+        u
+    }
+}
+
+// ---- mobs
+
+pub const WITHER: &str = "minecraft:wither";
+pub const DRAGON: &str = "minecraft:ender_dragon";
+/// The copies' own bodies, which the game counts as mobs.
+pub const BODY: &str = "minecraft:mannequin";
+/// These go on fighting while they walk their path, and hitting one doesn't take it off it: that is how a
+/// hundred copies' blows add up on the same boss.
+const FIGHTERS: [&str; 3] = [WITHER, "minecraft:warden", "minecraft:elder_guardian"];
+/// Every other tick is as often as a client is sent a mob's place anyway.
+const EVERY: u32 = 2;
+
+struct Live {
+    entity: EntityRef,
+    dim: u8,
+    track: u16,
+    /// Past the end of what is known: on its own, and recorded.
+    new: bool,
+    /// The player hit it or used it: it has its own mind for the rest of this run.
+    free: bool,
+    step: usize,
+}
+
+#[derive(Default)]
+pub struct Mobs {
+    live: Vec<Live>,
+    known: HashMap<u128, u16>,
+    /// The entities on their path, which the game must not despawn.
+    held: HashSet<u32>,
+    /// Those that are gone for this run.
+    dead: HashSet<u16>,
+    /// Boats and carts made in this run.
+    pub vehicles: HashSet<u32>,
+    /// Tracks this run added to, to save with it.
+    pub grown: HashSet<u16>,
+    /// When the player or a copy last hurt each.
+    hurt: HashMap<u16, u32>,
+    /// How the tracks were when the run began, for a run that is thrown away.
+    before: Vec<(usize, u32, Fate)>,
+    grown_before: HashSet<u16>,
+}
+
+fn fighter(kind: &str) -> bool {
+    FIGHTERS.contains(&kind)
+}
+fn pause(host: &mut dyn ServerHost, e: EntityRef, on: bool) {
+    if let Some(m) = host.mob(e) { let _ = m.set_ai_paused(host, on); }
+}
+
+impl Mobs {
+    pub fn learn(&mut self, s: &Session) {
+        self.known = s.tracks.iter().enumerate().map(|(i, t)| (t.uuid, i as u16)).collect();
+    }
+    pub fn knows(&self, uuid: u128) -> bool {
+        self.known.contains_key(&uuid)
+    }
+    pub fn restart(&mut self) {
+        self.live.clear();
+        self.held.clear();
+        self.dead.clear();
+        self.hurt.clear();
+    }
+    /// A run begins: remembers where every track stands.
+    pub fn mark(&mut self, s: &Session) {
+        self.before = s.tracks.iter().map(|t| (t.steps.len(), t.end, t.fate)).collect();
+        self.grown_before = self.grown.clone();
+    }
+    /// The run is thrown away, and what it saw of the mobs with it.
+    pub fn forget_run(&mut self, s: &mut Session) {
+        s.tracks.truncate(self.before.len());
+        for (t, (steps, end, fate)) in s.tracks.iter_mut().zip(&self.before) {
+            t.steps.truncate(*steps);
+            t.end = *end;
+            t.fate = *fate;
+        }
+        self.grown = self.grown_before.clone();
+        self.learn(s);
+    }
+    pub fn struck(&mut self, track: u16, t: u32) {
+        self.hurt.insert(track, t);
+    }
+    pub fn holds(&self, id: u32) -> bool {
+        self.held.contains(&id)
+    }
+    pub fn track_of(&self, id: u32) -> Option<u16> {
+        self.live.iter().find(|l| l.entity.id() == id).map(|l| l.track)
+    }
+    pub fn entity_of(&self, track: u16, dim: u8) -> Option<EntityRef> {
+        self.live.iter().find(|l| l.track == track && l.dim == dim).map(|l| l.entity)
+    }
+    /// The player got involved with a mob, so it stops following its path.
+    pub fn let_go(&mut self, host: &mut dyn ServerHost, s: &Session, id: u32) {
+        if let Some(l) = self.live.iter_mut().find(|l| l.entity.id() == id && !l.new && !l.free)
+            && !s.tracks.get(usize::from(l.track)).is_some_and(|t| fighter(s.text(t.kind)))
+        {
+            l.free = true;
+            self.held.remove(&l.entity.id());
+            pause(host, l.entity, false);
+        }
+    }
+    pub fn let_all_go(&mut self, host: &mut dyn ServerHost) {
+        self.held.clear();
+        for l in self.live.drain(..) { pause(host, l.entity, false) }
+    }
+
+    /// Takes away what the last run left: every mob comes back from its track, and items from the copies.
+    /// False when the level can't be read this tick.
+    pub fn sweep(&mut self, host: &mut dyn ServerHost, level: LevelRef) -> bool {
+        let Some(all) = level.all_entities(host) else { return false };
+        for e in all {
+            let Some(kind) = e.kind(host).map(|k| k.id(host)) else { continue };
+            let loose = matches!(kind.trim_start_matches("minecraft:"),
+                "item" | "experience_orb" | "arrow" | "spectral_arrow" | "trident" | "snowball" | "egg" | "ender_pearl"
+                | "eye_of_ender" | "splash_potion" | "lingering_potion" | "experience_bottle" | "firework_rocket" | "fireball"
+                | "small_fireball" | "dragon_fireball" | "wither_skull" | "wind_charge" | "breeze_wind_charge" | "shulker_bullet"
+                | "llama_spit" | "tnt" | "falling_block" | "area_effect_cloud" | "evoker_fangs" | "mannequin");
+            if kind == "minecraft:player" || kind == DRAGON { continue }
+            if loose || self.vehicles.remove(&e.id()) || host.mob(e).is_some() { e.discard(host); }
+        }
+        true
+    }
+
+    /// One tick of a level's mobs. `t` is the run's clock, `start` its first tick.
+    pub fn tick(&mut self, host: &mut dyn ServerHost, level: LevelRef, dim: u8, s: &mut Session, t: u32, start: u32) {
+        self.follow(host, level, dim, s, t);
+        if t % 5 == 0 || t < start + 5 { self.bring_back(host, level, dim, s, t) }
+        if t % 10 == 1 || t == start { self.meet(host, level, dim, s, t, start) }
+    }
+
+    /// The moment before a run, when the clock stands still.
+    pub fn idle(&mut self, host: &mut dyn ServerHost, level: LevelRef, dim: u8, s: &Session, t: u32) {
+        self.bring_back(host, level, dim, s, t.max(1));
+    }
+
+    fn follow(&mut self, host: &mut dyn ServerHost, level: LevelRef, dim: u8, s: &mut Session, t: u32) {
+        let (dead, grown, hurt) = (&mut self.dead, &mut self.grown, &self.hurt);
+        let held = &mut self.held;
+        self.live.retain_mut(|l| {
+            if l.dim != dim { return true }
+            let Some(k) = s.tracks.get_mut(usize::from(l.track)) else { return false };
+            match l.entity.is_alive(host) {
+                Some(true) => {}
+                gone => {
+                    // Out with its chunk it only waits; anything else is the end of it.
+                    let here = k.steps.last().is_some_and(|p| level.is_loaded(host, block_at(p.pos.map(f64::from))));
+                    held.remove(&l.entity.id());
+                    if gone.is_none() && !here { return false }
+                    dead.insert(l.track);
+                    if l.new {
+                        k.end = t;
+                        let slain = hurt.get(&l.track).is_some_and(|h| t.saturating_sub(*h) < 10);
+                        k.fate = if slain { Fate::Slain } else if gone.is_some() { Fate::Died } else { Fate::Left };
+                        grown.insert(l.track);
+                    }
+                    return false;
+                }
+            }
+            if l.free || (t % EVERY != 0) { return true }
+            if !l.new && t > k.end {
+                match k.fate {
+                    Fate::Open => {
+                        // From here it may despawn like any other, or every run would leave more of them.
+                        l.new = true;
+                        held.remove(&l.entity.id());
+                        pause(host, l.entity, false);
+                    }
+                    // What killed it the first time wasn't a hit of the player's: a fall, the sun.
+                    Fate::Died if t > k.end + 6 => {
+                        l.entity.set_invulnerable_time(host, 0);
+                        l.entity.hurt(host, "minecraft:generic_kill", 100_000.0, None, None);
+                        dead.insert(l.track);
+                        return false;
+                    }
+                    Fate::Left => {
+                        l.entity.discard(host);
+                        dead.insert(l.track);
+                        return false;
+                    }
+                    // The copy that killed it is gone, or it missed.
+                    Fate::Slain if t > k.end + 40 => {
+                        l.free = true;
+                        held.remove(&l.entity.id());
+                        pause(host, l.entity, false);
+                    }
+                    Fate::Died | Fate::Slain => {}
+                }
+            }
+            if l.new {
+                if let (Some(p), Some([yaw, pitch])) = (l.entity.position(host), l.entity.rotation(host)) {
+                    let head = l.entity.head_yaw(host).unwrap_or(yaw);
+                    k.push(Step { t, pos: p.map(|v| v as f32), yaw: pack_angle(yaw), head: pack_angle(head), pitch: pack_angle(pitch) });
+                    k.end = t;
+                    grown.insert(l.track);
+                }
+            } else {
+                let i = k.index(t);
+                // A mob that stands still costs nothing.
+                if i != l.step && let Some(p) = k.steps.get(i) {
+                    l.entity.teleport_to(host, p.pos.map(f64::from), Some([unpack_angle(p.yaw), unpack_angle(p.pitch)]));
+                    l.entity.set_head_yaw(host, unpack_angle(p.head));
+                    l.step = i;
+                }
+            }
+            true
+        });
+    }
+
+    /// Makes the mobs whose time it is, where their chunk is loaded.
+    fn bring_back(&mut self, host: &mut dyn ServerHost, level: LevelRef, dim: u8, s: &Session, t: u32) {
+        let here: HashSet<u16> = self.live.iter().map(|l| l.track).collect();
+        for (i, k) in s.tracks.iter().enumerate() {
+            let track = i as u16;
+            if k.dim != dim || k.start > t || (t > k.end && k.fate != Fate::Open) || here.contains(&track) || self.dead.contains(&track) {
+                continue;
+            }
+            let kind = s.text(k.kind);
+            // A wither comes from the copies that build it. (Bodies were taken for mobs before 0.2.1.)
+            if kind == WITHER || kind == BODY { continue }
+            let step = k.index(t);
+            let Some(p) = k.steps.get(step) else { continue };
+            let pos = p.pos.map(f64::from);
+            if !level.is_loaded(host, block_at(pos)) { continue }
+            let Some(Tag::Compound(mut nbt)) = take_nbt(&mut In(&k.nbt), 0) else { continue };
+            let angles = [p.yaw, p.pitch].map(|a| Tag::Float(unpack_angle(a).to_bits())).to_vec();
+            nbt.insert("Rotation".into(), Tag::List(angles));
+            // Recordings before 0.2.1 marked every mob as one to keep.
+            if !host.entity_type_is_animal(kind) && !nbt.contains_key(&"CustomName".into()) {
+                nbt.remove(&"PersistenceRequired".into());
+            }
+            let Some(entity) = summon(host, dim, kind, pos, nbt) else {
+                self.dead.insert(track);
+                continue;
+            };
+            if !fighter(kind) { pause(host, entity, true) }
+            self.held.insert(entity.id());
+            self.live.push(Live { entity, dim, track, new: false, free: false, step });
+        }
+    }
+
+    /// Starts a track for each mob seen for the first time.
+    fn meet(&mut self, host: &mut dyn ServerHost, level: LevelRef, dim: u8, s: &mut Session, t: u32, start: u32) {
+        let Some(all) = level.all_entities(host) else { return };
+        let here: HashSet<u32> = self.live.iter().map(|l| l.entity.id()).collect();
+        for e in all {
+            if here.contains(&e.id()) || host.mob(e).is_none() || e.is_alive(host) != Some(true) { continue }
+            let Some(kind) = e.kind(host).map(|k| k.id(host)) else { continue };
+            if kind == DRAGON || kind == BODY { continue }
+            let (Some(uuid), Some(pos)) = (e.uuid(host), e.position(host)) else { continue };
+            if self.known.contains_key(&uuid) { continue }
+            let kind_i = s.intern(&kind);
+            if kind == WITHER {
+                let taken: Vec<u16> = self.live.iter().map(|l| l.track).collect();
+                if let Some(track) = s.match_track(kind_i, dim, pos, t, &taken) {
+                    self.live.push(Live { entity: e, dim, track, new: false, free: false, step: usize::MAX });
+                    continue;
+                }
+            }
+            if s.tracks.len() >= usize::from(NO_TRACK) { return }
+            let mut nbt = e.nbt(host).unwrap_or_default();
+            for key in ["Passengers", "leash", "Motion", "Pos", "id"] { nbt.remove(&key.into()); }
+            let mut o = Out::default();
+            put_nbt(&mut o, &Tag::Compound(nbt));
+            let [yaw, pitch] = e.rotation(host).unwrap_or_default();
+            // Those met in the first moments were there all along.
+            let from = if t < start + 12 { start } else { t };
+            let step = Step { t: from, pos: pos.map(|v| v as f32), yaw: pack_angle(yaw), head: pack_angle(yaw), pitch: pack_angle(pitch) };
+            let track = s.tracks.len() as u16;
+            s.tracks.push(Track { kind: kind_i, uuid, dim, start: from, end: t, fate: Fate::Open, nbt: o.0, steps: vec![step] });
+            self.known.insert(uuid, track);
+            self.grown.insert(track);
+            self.live.push(Live { entity: e, dim, track, new: true, free: false, step: 0 });
+        }
+    }
+}
+
+/// Whether the mob spawning belongs in this run. Where an earlier run already was at this moment, its mobs are
+/// known: another one would make every run fuller than the last.
+pub fn spawn_allowed(s: &Session, dim: u8, pos: [f64; 3], t: u32, player: Option<[f64; 3]>) -> bool {
+    // This close to the player nothing spawns by itself: an egg, a calf, a spawner.
+    if player.is_some_and(|p| dist2(p, pos) < 24.0 * 24.0) { return true }
+    !s.echoes.iter().filter_map(|e| e.frame(t)).any(|f| {
+        let d = [f64::from(f.pos[0]) - pos[0], f64::from(f.pos[2]) - pos[2]];
+        f.dim == dim && d[0] * d[0] + d[1] * d[1] < 128.0 * 128.0
+    })
+}
+
+/// A dimension's number from its level.
+pub fn dim_at(host: &dyn Host, level: LevelRef) -> Option<u8> {
+    dim_named(&level.dimension().id(host)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+fn a_block_goes_back_to_what_it_was_first() {
+        let at = |old| Change { dim: 0, pos: [3, 64, -5], old, data: None };
+        let key = (0, 0, -1);
+        let mut u = Undo::<&str>::default();
+        u.note(at("stone"));
+        u.note(at("air"));
+        assert!(!u.waits(key));
+        u.turn_back();
+        assert!(u.waits(key));
+        assert_eq!(u.base[&key][&[3, 64, -5]].0, "stone");
+        // The next run changes it again, from there, and it goes back again.
+        u.due.clear();
+        u.turn_back();
+        assert!(!u.waits(key), "nothing changed since");
+        u.note(at("stone"));
+        u.turn_back();
+        assert!(u.waits(key));
+        assert_eq!(u.unsaved.len(), 1, "and is in the file once");
+    }
+
+    #[test]
+    fn mobs_only_spawn_where_no_run_has_been_at_that_moment() {
+        let mut s = Session::new(0);
+        let frame = |x| Frame { pos: [x, 64.0, 0.0], yaw: 0, pitch: 0, pose: 0, dim: 0 };
+        let mut e = Echo { number: 1, start: 1, ..Echo::default() };
+        e.push_frame(1, frame(0.0));
+        e.push_frame(50, frame(0.0));
+        s.echoes.push(e);
+        let far = Some([5000.0, 64.0, 0.0]);
+        assert!(!spawn_allowed(&s, 0, [60.0, 64.0, 0.0], 30, far), "known ground");
+        assert!(spawn_allowed(&s, 0, [60.0, 64.0, 0.0], 51, far), "after that run ended");
+        assert!(spawn_allowed(&s, 0, [400.0, 64.0, 0.0], 30, far), "nobody was there");
+        assert!(spawn_allowed(&s, 1, [60.0, 64.0, 0.0], 30, far), "another dimension");
+        assert!(spawn_allowed(&s, 0, [60.0, 64.0, 0.0], 30, Some([55.0, 64.0, 0.0])), "the player's own egg");
+    }
+
+    #[test]
+    fn a_run_thrown_away_leaves_the_mobs_as_they_were() {
+        let step = |t| Step { t, pos: [t as f32, 0.0, 0.0], yaw: 0, head: 0, pitch: 0 };
+        let mut s = Session::new(0);
+        s.tracks.push(Track { uuid: 1, end: 5, steps: vec![step(1)], ..Track::default() });
+        let mut m = Mobs::default();
+        m.learn(&s);
+        m.mark(&s);
+        s.tracks[0].push(step(9));
+        s.tracks[0].end = 9;
+        s.tracks[0].fate = Fate::Died;
+        s.tracks.push(Track { uuid: 2, ..Track::default() });
+        m.grown.extend([0, 1]);
+        m.forget_run(&mut s);
+        assert_eq!((s.tracks.len(), s.tracks[0].steps.len(), s.tracks[0].end, s.tracks[0].fate), (1, 1, 5, Fate::Open));
+        assert!(m.knows(1) && !m.knows(2) && m.grown.is_empty());
+    }
+}

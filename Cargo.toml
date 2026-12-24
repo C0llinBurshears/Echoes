@@ -1,0 +1,11 @@
+[package]
+name = "mod-echoes"
+version = "0.2.2"
+edition = "2024"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+horizon-mod-api = { path = ".horizon/sdk/api/crates/horizon-mod-api" }
