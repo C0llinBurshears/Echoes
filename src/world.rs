@@ -205,6 +205,16 @@ const SPARED: [&str; 8] = ["fall", "in_wall", "cramming", "drown", "on_fire", "f
 /// How long a creeper hisses.
 const FUSE: u32 = 30;
 
+/// What a copy's blow does to a mob.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Force {
+    Full,
+    /// The mob dies when its path ends, and no sooner.
+    Spare,
+    /// A newer run got involved with the mob, so it is that run's.
+    None,
+}
+
 /// What a blow does to a mob.
 #[derive(Debug, PartialEq)]
 pub enum Blow {
@@ -349,12 +359,20 @@ impl Mobs {
     pub fn newest(&self, s: &Session, track: u16) -> u16 {
         s.tracks.get(usize::from(track)).and_then(|t| self.known.get(&t.uuid)).copied().unwrap_or(track)
     }
-    /// The entity of a track, and whether it is on a path that must not be cut short.
-    pub fn entity_of(&self, s: &Session, track: u16, dim: u8) -> Option<(EntityRef, bool)> {
+    /// The entity of a track, and what a blow of run `run` does to it.
+    pub fn entity_of(&self, s: &Session, track: u16, dim: u8, run: u32) -> Option<(EntityRef, Force)> {
         let track = self.newest(s, track);
         let l = self.live.iter().find(|l| l.track == track && l.dim == dim)?;
         let k = s.tracks.get(usize::from(track))?;
-        Some((l.entity, !l.new && !l.free && k.exact && !fighter(s.text(k.kind))))
+        Some((l.entity, if fighter(s.text(k.kind)) {
+            Force::Full
+        } else if k.branch > run {
+            Force::None
+        } else if !l.new && !l.free && k.exact {
+            Force::Spare
+        } else {
+            Force::Full
+        }))
     }
     /// The player got involved with a mob, so it leaves its path. What it does from here on is recorded, and is its
     /// path in every later run.
@@ -381,8 +399,9 @@ impl Mobs {
         self.author(s, l.entity.id())
     }
     pub fn deed(&mut self, s: &mut Session, track: u16, t: u32, e: Event) {
+        let run = s.next_number;
         if let Some(k) = s.tracks.get_mut(usize::from(track)) {
-            k.deeds.push((t, e));
+            k.deeds.push(Deed { t, run, event: e });
             self.grown.insert(track);
         }
     }

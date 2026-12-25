@@ -24,6 +24,11 @@ another copy, and so on.
 ender chests, damage dealt, arrows and thrown items, end crystals. A copy of a run you died in drops everything it
 carried where you died (not with the `keep_inventory` rule on).
 
+**Runs don't get in each other's way.** At any one block the newest run to do something there has the last word: a table
+you put down in run 4 is not broken by run 3's copy a moment later. What a run got is locked in: mine an ore before an
+older copy gets to it and you both have it. Copies pick up their own drops, not yours, and never take out of a chest what
+a newer run put in. A mob a newer run got involved with is no longer hurt by older copies, bosses aside.
+
 **Mobs** are recorded the first time they are met and take the same path in every later run. They don't attack
 while they do, though shots they fired are replayed. Hit one or use it and it leaves that path, and what it does
 from then on is its path in every later run: who it chased, where it blew up, what it broke and what dropped.

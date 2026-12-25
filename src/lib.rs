@@ -1,5 +1,6 @@
 //! Echoes: a time loop. Every run is recorded, dying puts the world back as it was, and each
 //! earlier run is played back by a copy of the player that does the same things at the same moments.
+mod claims;
 mod fire;
 mod game;
 mod model;

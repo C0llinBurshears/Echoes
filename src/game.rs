@@ -1,4 +1,5 @@
 //! The loop itself: recording the player, starting the world over, and acting out the earlier runs.
+use crate::claims::{Claims, ENDER, Spot};
 use crate::fire::Fires;
 use crate::model::*;
 use crate::world::*;
@@ -27,6 +28,8 @@ pub const COMMANDS: [&str; 13] = [
 const REACH: f64 = 4.0;
 const PATIENCE: u32 = 30;
 const FIRE: &str = "minecraft:fire";
+/// How many ticks ahead a copy's coming for its things is looked for.
+const SAVED: u32 = 200;
 const BAR: &str = "echoes:timer";
 const TAG: &str = "echoes_copy";
 /// The bar fills up over ten minutes, the video's limit. Nothing ends when it is full.
@@ -93,9 +96,12 @@ pub struct State {
     path: PathBuf,
     run: Echo,
     actors: Vec<Actor>,
-    /// What is to be done in each dimension, with the run whose doing it is; 0 for a mob's.
+    /// What is to be done in each dimension, with the run that did it or saw it.
     queues: [VecDeque<(u32, Event)>; 3],
     fires: Fires,
+    claims: Claims<ItemStack>,
+    /// What the player's own doing dropped, which copies leave alone.
+    mine: HashSet<u32>,
     chunks: HashSet<(u8, i32, i32)>,
     sticky: HashSet<(u8, i32, i32)>,
     states: HashMap<u32, Option<BlockState>>,
@@ -232,6 +238,10 @@ impl State {
         let t = self.t.max(self.run.start);
         self.run.events.push((t, event));
     }
+    /// The number of the run being played.
+    fn number(&self) -> u32 {
+        self.session.as_ref().map_or(1, |s| s.next_number)
+    }
     fn text(&mut self, s: &str) -> u32 {
         self.session.as_mut().map_or(0, |x| x.intern(s))
     }
@@ -242,9 +252,10 @@ impl State {
 
     pub fn record_block(&mut self, dim: impl std::fmt::Debug + PartialEq + Copy, pos: [i32; 3], state: &str) {
         let Some(dim) = dim_of(dim) else { return };
-        let (t, number) = (self.t.max(self.run.start), self.session.as_ref().map_or(1, |s| s.next_number));
+        let (t, number) = (self.t.max(self.run.start), self.number());
         for pos in self.fires.stir((dim, pos), t, number) { self.record_event(Event::Free { dim, pos }) }
         if name_of(state) == FIRE { self.fires.take((dim, pos), number) }
+        self.claims.claim((dim, pos), number);
         let state = self.text(state);
         self.record_event(Event::Block { dim, pos, state });
     }
@@ -268,7 +279,8 @@ impl State {
         let Some(dim) = dim_of(dim) else { return };
         // Growing older is no news.
         if name_of(old) == name_of(new) { return }
-        let number = self.session.as_ref().map_or(1, |s| s.next_number);
+        let number = self.number();
+        self.claims.claim((dim, pos), number);
         let from = self.fires.cause((dim, pos), self.t);
         if name_of(new) == FIRE { self.fires.take((dim, pos), number) }
         let (old, new) = (self.text(old), self.text(new));
@@ -283,6 +295,7 @@ impl State {
             (Some(uuid), Some(s)) => self.mobs.author_by_uuid(s, uuid),
             _ => self.blast.as_ref().filter(|b| b.0 == self.t).and_then(|b| b.1),
         };
+        self.claims.claim((dim, pos), self.number());
         let state = self.text(state);
         self.record_deed(by, Event::Block { dim, pos, state });
     }
@@ -473,6 +486,8 @@ impl State {
             // Left in an unloaded chunk by a run that is over.
             return false;
         }
+        // The drops are announced right before they appear.
+        if playing && kind == "minecraft:item" && self.just_dropped(pos) { self.mine.insert(id); }
         let Some(e) = host.entity(id) else { return true };
         if host.mob(e).is_none() { return true }
         if from_disk {
@@ -482,6 +497,12 @@ impl State {
         if !playing { return s.tracks.is_empty() }
         let player = self.owner.and_then(|p| p.entity().position(host));
         spawn_allowed(s, dim, pos, self.t, player)
+    }
+    /// Whether something the player broke or killed this tick drops its things here.
+    fn just_dropped(&self, pos: [f64; 3]) -> bool {
+        let near = |d: &ItemDrop| dist2(d.position, pos) < 0.25;
+        self.drops.iter().any(|(t, _, _, d)| *t == self.t.max(self.run.start) && near(d))
+            || LOOT.lock().is_ok_and(|l| l.iter().any(|(_, l)| matches!(l, Loot::Items(all) if all.iter().any(near))))
     }
     /// Whether the level may look for a new mob here at all; saves making one only to refuse it.
     pub fn may_spawn(&self, host: &dyn Host, dim: &str, pos: [f64; 3]) -> bool {
@@ -603,6 +624,11 @@ impl State {
         if old_menu != menu || old.len() != slots.len() { return }
         for (at, slot, stack, put) in transfers(&old, &slots, &self.pockets, &pockets, &tossed) {
             let Some(item) = self.item(host, &stack) else { continue };
+            let (spot, run, n) = (spot_of(&at), self.number(), stack.count());
+            // Using a chest makes it this run's: an older one no longer breaks it.
+            if spot != ENDER { self.claims.claim(spot, run); }
+            let one = kind_of(stack);
+            if put { self.claims.put(spot, one, run, n) } else { self.claims.take(spot, &one, run, n) }
             self.record_event(if put { Event::Put { at, slot, item } } else { Event::Take { at, slot, item } });
         }
     }
@@ -627,6 +653,17 @@ fn scatter(t: u32, i: u32) -> [f64; 3] {
 }
 fn total(stacks: &[ItemStack], like: &ItemStack) -> i64 {
     stacks.iter().filter(|s| s.is_stackable_with(like) || same(s, like)).map(|s| i64::from(s.count())).sum()
+}
+/// The stack as a kind of item, whatever its size.
+fn kind_of(mut s: ItemStack) -> ItemStack {
+    let _ = s.set_count(1);
+    s
+}
+fn spot_of(at: &Store) -> Spot {
+    match at {
+        Store::Block { dim, pos } => (*dim, *pos),
+        Store::Ender => ENDER,
+    }
 }
 fn same(a: &ItemStack, b: &ItemStack) -> bool {
     a.same_item(b) && a.same_components(b)
@@ -777,6 +814,8 @@ impl State {
         self.tossed.clear();
         self.picks.clear();
         self.replayed.clear();
+        self.mine.clear();
+        self.claims = Claims::default();
         self.blast = None;
         self.mobs.restart();
         self.plan();
@@ -808,19 +847,19 @@ impl State {
         let mut blast = |t: u32, e: &Event| if let Event::Blast { dim, pos, .. } = e { self.blasts.push((t, *dim, *pos)) };
         for (i, k) in s.tracks.iter().enumerate() {
             if k.void || self.mobs.newest(s, i as u16) != i as u16 { continue }
-            for (n, (t, e)) in k.deeds.iter().enumerate() {
-                self.deeds.push((*t, i as u16, n));
-                blast(*t, e);
+            for (n, d) in k.deeds.iter().enumerate() {
+                self.deeds.push((d.t, i as u16, n));
+                blast(d.t, &d.event);
             }
         }
         s.echoes.iter().flat_map(|e| &e.events).for_each(|(t, e)| blast(*t, e));
         self.deeds.sort_by_key(|d| d.0);
     }
     /// The mobs' deeds up to tick `until` that are still to be done; not of those that go another way this time.
-    fn coming<'a>(&'a self, s: &'a Session, until: u32) -> impl Iterator<Item = &'a Event> {
+    fn coming<'a>(&'a self, s: &'a Session, until: u32) -> impl Iterator<Item = &'a Deed> {
         self.deeds[self.next_deed.min(self.deeds.len())..].iter().take_while(move |d| d.0 <= until)
             .filter(|d| self.mobs.newest(s, d.1) == d.1)
-            .filter_map(|d| s.tracks.get(usize::from(d.1))?.deeds.get(d.2)).map(|(_, e)| e)
+            .filter_map(|d| s.tracks.get(usize::from(d.1))?.deeds.get(d.2))
     }
 
     fn fail(&mut self, host: &mut dyn ServerHost, why: &str) {
@@ -859,10 +898,10 @@ impl State {
         let Some(s) = &self.session else { return };
         let mut ender = Vec::new();
         // The mobs first: a blast comes before the player's things fall where it killed them.
-        let due: Vec<Event> = self.coming(s, self.t).cloned().collect();
+        let due: Vec<Deed> = self.coming(s, self.t).cloned().collect();
         self.next_deed = self.deeds.partition_point(|d| d.0 <= self.t);
-        for e in due {
-            if let Some((dim, _)) = e.place() && let Some(q) = self.queues.get_mut(usize::from(dim)) { q.push_back((0, e)) }
+        for d in due {
+            if let Some((dim, _)) = d.event.place() && let Some(q) = self.queues.get_mut(usize::from(dim)) { q.push_back((d.run, d.event)) }
         }
         for (echo, actor) in s.echoes.iter().zip(&mut self.actors) {
             while let Some((t, event)) = echo.events.get(actor.next) {
@@ -874,7 +913,7 @@ impl State {
                         actor.dirty = true;
                     }
                     Event::Swing => actor.swing = true,
-                    Event::Put { at: Store::Ender, .. } | Event::Take { at: Store::Ender, .. } => ender.push(event.clone()),
+                    Event::Put { at: Store::Ender, .. } | Event::Take { at: Store::Ender, .. } => ender.push((echo.number, event.clone())),
                     other => if let Some((dim, _)) = other.place()
                         && let Some(q) = self.queues.get_mut(usize::from(dim))
                     {
@@ -883,7 +922,7 @@ impl State {
                 }
             }
         }
-        for e in ender { self.act_ender(host, &e) }
+        for (run, e) in ender { self.act_ender(host, run, &e) }
         if self.t % 20 == 1 { self.hold_chunks(host) }
     }
 
@@ -893,7 +932,7 @@ impl State {
         if self.queues.iter().any(|q| !q.is_empty()) { return false }
         let ready = |(dim, pos): (u8, [i32; 3])| DIMS.get(usize::from(dim))
             .is_none_or(|d| host.level(d).is_some_and(|l| l.is_loaded(host, pos))) && !self.undo.waits(chunk_of(dim, pos));
-        self.coming(s, self.t + 1).filter_map(Event::place).all(ready) && s.echoes.iter().zip(&self.actors).all(|(echo, actor)| {
+        self.coming(s, self.t + 1).filter_map(|d| d.event.place()).all(ready) && s.echoes.iter().zip(&self.actors).all(|(echo, actor)| {
             echo.events[actor.next.min(echo.events.len())..].iter()
                 .take_while(|(t, _)| *t <= self.t + 1)
                 .filter_map(|(_, e)| e.place())
@@ -909,9 +948,9 @@ impl State {
         let from = self.t;
         let mut lying = Vec::new();
         for e in self.coming(s, from + AHEAD) {
-            if let Some((d, p)) = e.place() {
+            if let Some((d, p)) = e.event.place() {
                 want.insert(chunk_of(d, p));
-                if matches!(e, Event::Item { .. }) { lying.push(chunk_of(d, p)) }
+                if matches!(e.event, Event::Item { .. }) { lying.push(chunk_of(d, p)) }
             }
         }
         self.sticky.extend(lying);
@@ -1158,7 +1197,8 @@ impl State {
                 let text = s.text(*state).to_owned();
                 let Some(new) = *self.states.entry(*state).or_insert_with(|| host.block_state_id(&text)) else { return };
                 let Some(old) = level.block_state(host, *pos) else { return };
-                if old == new { return }
+                // Whoever did something here last in the order of the runs has the say, whenever the others come by.
+                if !self.claims.claim((dim, *pos), run) || old == new { return }
                 let was = host.block_state_string(old).unwrap_or_default();
                 let (from, to) = (name_of(&was), name_of(&text));
                 if to == FIRE { self.fires.take((dim, *pos), run) }
@@ -1175,12 +1215,18 @@ impl State {
             }
             Event::Item { pos, vel, delay, item, .. } => {
                 if let Some(stack) = host.item_from_snbt(s.text(*item)) {
-                    let _ = level.spawn_item_with_motion(host, pos[0], pos[1], pos[2], stack, *vel, *delay);
+                    // The copy that comes to pick it up gets it, not whoever stands there now.
+                    let delay = (*delay).max(saved_for(host, s, run, self.t, *pos, &stack));
+                    let _ = level.spawn_item_with_motion(host, pos[0], pos[1], pos[2], stack, *vel, delay);
                 }
             }
             Event::Put { at: Store::Block { pos, .. }, slot, item } => {
                 let Some(stack) = host.item_from_snbt(s.text(*item)) else { return };
                 let left = shift(host, level, *pos, *slot, &stack, true);
+                if left < stack.count() {
+                    self.claims.claim((dim, *pos), run);
+                    self.claims.put((dim, *pos), kind_of(stack.clone()), run, stack.count() - left);
+                }
                 if left > 0 {
                     // No chest, or a full one: the items land on the spot instead of being lost.
                     let mut rest = stack;
@@ -1191,8 +1237,16 @@ impl State {
                 }
             }
             Event::Take { at: Store::Block { pos, .. }, slot, item } => {
-                if let Some(stack) = host.item_from_snbt(s.text(*item)) {
-                    shift(host, level, *pos, *slot, &stack, false);
+                if let Some(mut stack) = host.item_from_snbt(s.text(*item)) {
+                    // What a newer run took first is gone from here, but this one had it all the same. What a newer
+                    // run brought stays.
+                    self.claims.claim((dim, *pos), run);
+                    let (spot, kind) = ((dim, *pos), kind_of(stack.clone()));
+                    let n = self.claims.free(spot, &kind, run, held_in(host, level, *pos, &stack)).min(stack.count());
+                    if n > 0 && stack.set_count(n).is_ok() {
+                        let left = shift(host, level, *pos, *slot, &stack, false);
+                        self.claims.take(spot, &kind, run, n.saturating_sub(left));
+                    }
                 }
             }
             Event::Pick { pos, item, .. } => {
@@ -1202,7 +1256,7 @@ impl State {
             }
             Event::Hit { kind, pos, amount, track, .. } => {
                 let kind = s.text(*kind).to_owned();
-                self.hit(host, level, dim, &kind, *pos, *amount, *track);
+                self.hit(host, level, dim, &kind, *pos, *amount, *track, run);
             }
             Event::Shoot { kind, pos, vel, nbt, .. } => {
                 let kind = s.text(*kind).to_owned();
@@ -1222,6 +1276,7 @@ impl State {
                 let lava = from == pos && name_of(&to) == FIRE;
                 if !self.fires.follows((dim, *from), run) || name_of(&name(*pos)) != name_of(was) || !(lava || name_of(&name(*from)) == FIRE) { return }
                 let Some(state) = *self.states.entry(*new).or_insert_with(|| host.block_state_id(&to)) else { return };
+                if !self.claims.claim((dim, *pos), run) { return }
                 if name_of(&to) == FIRE { self.fires.take((dim, *pos), run) }
                 let _ = level.set_block(host, *pos, state, BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS);
             }
@@ -1247,7 +1302,7 @@ impl State {
             let mut found: Vec<(f64, ItemEntityRef, u32)> = level
                 .entities_in(host, pos.map(|v| v - REACH), pos.map(|v| v + REACH)).unwrap_or_default().into_iter()
                 .filter_map(|e| {
-                    let item = host.item_entity(e)?;
+                    let item = host.item_entity(e).filter(|_| !self.mine.contains(&e.id()))?;
                     let stack = item.stack(host).filter(|s| same(s, want))?;
                     Some((dist2(e.position(host)?, *pos), item, stack.count()))
                 }).collect();
@@ -1269,7 +1324,7 @@ impl State {
         });
     }
 
-    fn act_ender(&mut self, host: &mut dyn ServerHost, e: &Event) {
+    fn act_ender(&mut self, host: &mut dyn ServerHost, run: u32, e: &Event) {
         let (Some(p), Some(s)) = (self.owner, &self.session) else { return };
         let (put, slot, item) = match e {
             Event::Put { slot, item, .. } => (true, *slot, *item),
@@ -1278,7 +1333,10 @@ impl State {
         };
         let Some(mut stack) = host.item_from_snbt(s.text(item)) else { return };
         let have: HashMap<u32, ItemStack> = p.ender_chest(host).unwrap_or_default().into_iter().collect();
-        let mut left = stack.count();
+        let kind = kind_of(stack.clone());
+        let there = have.values().filter(|s| same(s, &stack)).map(ItemStack::count).sum();
+        let mut left = if put { stack.count() } else { self.claims.free(ENDER, &kind, run, there).min(stack.count()) };
+        let all = left;
         let most = host.max_stack_size(stack.item()).unwrap_or(64).max(1);
         for i in std::iter::once(u32::from(slot)).chain(0..27) {
             if left == 0 { break }
@@ -1292,35 +1350,42 @@ impl State {
             let next = (to > 0 && stack.set_count(to).is_ok()).then(|| stack.clone());
             let _ = p.set_ender_chest_slot(host, i, next);
         }
+        if put { self.claims.put(ENDER, kind, run, all - left) } else { self.claims.take(ENDER, &kind, run, all - left) }
     }
 
     /// Does an earlier run's damage again to the mob it was done to, or the nearest of its kind. It is
     /// taken straight off its health, so a hundred copies' hits in one tick all count.
     #[allow(clippy::too_many_arguments)]
-    fn hit(&mut self, host: &mut dyn ServerHost, level: LevelRef, dim: u8, kind: &str, pos: [f64; 3], amount: f32, track: u16) {
+    fn hit(&mut self, host: &mut dyn ServerHost, level: LevelRef, dim: u8, kind: &str, pos: [f64; 3], amount: f32, track: u16, run: u32) {
         let target = if track != NO_TRACK {
             let Some(s) = &self.session else { return };
             self.mobs.struck(self.mobs.newest(s, track), self.t);
-            self.mobs.entity_of(s, track, dim)
+            self.mobs.entity_of(s, track, dim, run)
         } else {
             let near = if kind == DRAGON { level.all_entities(host) }
                 else { level.entities_in(host, pos.map(|v| v - 6.0), pos.map(|v| v + 6.0)) };
             near.unwrap_or_default().into_iter()
                 .filter(|e| e.is_alive(host) == Some(true) && e.kind(host).is_some_and(|k| k.id(host) == kind))
                 .filter_map(|e| Some((e, dist2(e.position(host)?, pos))))
-                .min_by(|a, b| a.1.total_cmp(&b.1)).map(|(e, _)| (e, false))
+                .min_by(|a, b| a.1.total_cmp(&b.1)).map(|(e, _)| (e, Force::Full))
         };
-        let Some((e, on_path)) = target else { return };
+        let Some((e, force)) = target else { return };
         // The kill is the player's, for the loot and experience only a player's kill gives.
         let me = self.owner.filter(|p| p.level(host) == Some(level)).map(PlayerRef::entity);
         e.set_invulnerable_time(host, 0);
         let body = host.living(e);
         match body.and_then(|b| b.health(host)) {
             // The last blow took what was left, give or take a rounding. A mob on its path dies when the path ends.
-            Some(hp) if kind != DRAGON && (on_path || hp > amount + 0.01) => {
+            Some(hp) if kind != DRAGON && (force != Force::Full || hp > amount + 0.01) => {
                 // A scratch for the red flash and the cry, by nobody it could go after.
                 e.hurt(host, "minecraft:player_attack", 0.001, None, None);
-                if let Some(b) = body { b.set_health(host, if on_path { (hp - amount).max(hp.min(1.0)) } else { hp - amount }); }
+                if let Some(b) = body { 
+                    b.set_health(host, match force {
+                        Force::Full => hp - amount,
+                        Force::Spare => (hp - amount).max(hp.min(1.0)),
+                        Force::None => hp,
+                    });
+                }
             }
             Some(_) if kind != DRAGON => { e.hurt(host, "minecraft:player_attack", 100_000.0, None, me); }
             _ => { e.hurt(host, "minecraft:player_attack", amount, None, me); }
@@ -1574,6 +1639,24 @@ fn force(host: &mut dyn ServerHost, tickets: TicketController, (dim, x, z): (u8,
     host.level(DIMS[usize::from(dim).min(2)])
         .and_then(|l| l.chunk_ref(host, [x, z]))
         .is_some_and(|c| c.set_transient_forced(host, tickets, 1, on, false))
+}
+
+/// How long what run `run` drops here lies there for its copy alone: until that picks it up, if it soon does.
+fn saved_for(host: &dyn ServerHost, s: &Session, run: u32, t: u32, pos: [f64; 3], stack: &ItemStack) -> u32 {
+    let Some(echo) = s.echoes.iter().find(|e| e.number == run) else { return 0 };
+    let from = echo.events.partition_point(|(at, _)| *at < t);
+    echo.events[from..].iter().take_while(|(at, _)| *at <= t + SAVED).find_map(|(at, e)| match e {
+        Event::Pick { pos: p, item, .. } if dist2(*p, pos) < 64.0
+            && host.item_from_snbt(s.text(*item)).is_some_and(|i| same(&i, stack)) => Some(at - t + PATIENCE),
+        _ => None,
+    }).unwrap_or(0)
+}
+
+/// How many items like `stack` are in the container at `pos`.
+fn held_in(host: &mut dyn ServerHost, level: LevelRef, pos: [i32; 3], stack: &ItemStack) -> u32 {
+    let Some(items) = level.capability(host, &ITEMS, pos, None) else { return 0 };
+    let what = ItemResource::of(stack);
+    (0..items.size(host)).map(|i| if items.resource(host, i).as_ref() == Some(&what) { items.amount(host, i) } else { 0 }).sum()
 }
 
 /// Moves `stack` into or out of the container at `pos`, its slot first and then any other; how many were left over.

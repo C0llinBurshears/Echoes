@@ -165,6 +165,14 @@ pub struct Step {
     pub pitch: i16,
 }
 
+/// Something a mob did, and the run that saw it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Deed {
+    pub t: u32,
+    pub run: u32,
+    pub event: Event,
+}
+
 /// A mob as it was when it was first met, and the path it took from there.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Track {
@@ -178,7 +186,7 @@ pub struct Track {
     pub nbt: Vec<u8>,
     pub steps: Vec<Step>,
     /// What it did to the world, and what it dropped.
-    pub deeds: Vec<(u32, Event)>,
+    pub deeds: Vec<Deed>,
     /// When the world hurt it, by fire or a fall.
     pub hurts: Vec<u32>,
     /// The run whose player changed the mob's path here, when this is not how it went at first. The newest of
@@ -204,14 +212,14 @@ impl Track {
         let mut k = self.clone();
         // This tick's step is its own to take.
         k.steps.truncate(self.steps.partition_point(|s| s.t < t).max(1));
-        k.deeds.retain(|(at, _)| *at <= t);
+        k.deeds.retain(|d| d.t <= t);
         k.hurts.retain(|at| *at <= t);
         (k.end, k.fate, k.branch, k.by, k.loot, k.exact) = (t, Fate::Open, run, run, false, true);
         k
     }
     /// When it blew up.
     pub fn blast(&self) -> Option<u32> {
-        self.deeds.iter().rev().find(|(_, e)| matches!(e, Event::Blast { .. })).map(|(t, _)| *t)
+        self.deeds.iter().rev().find(|d| matches!(d.event, Event::Blast { .. })).map(|d| d.t)
     }
     /// Adds a step, unless the mob hardly moved.
     pub fn push(&mut self, step: Step) {
@@ -281,7 +289,7 @@ impl Session {
             } else if k.by == number && k.fate == Fate::Slain {
                 k.fate = Fate::Open;
                 let end = k.end;
-                k.deeds.retain(|(t, e)| t + 3 < end || !matches!(e, Event::Item { .. } | Event::Xp { .. }));
+                k.deeds.retain(|d| d.t + 3 < end || !matches!(d.event, Event::Item { .. } | Event::Xp { .. }));
                 k.loot = false;
             }
         }
@@ -462,7 +470,9 @@ fn body(r: &Record) -> (u8, Out) {
             o.u32(t.hurts.len() as u32);
             for t in &t.hurts { o.u32(*t); }
             o.u32(t.deeds.len() as u32);
-            for (t, e) in &t.deeds { o.u32(*t); put_event(&mut o, e); }
+            for d in &t.deeds { o.u32(d.t); put_event(&mut o, &d.event); }
+            // Since 0.4.0.
+            for d in &t.deeds { o.u32(d.run); }
             4
         }
         Record::Undo => 5,
@@ -520,7 +530,8 @@ impl Session {
                     let bits = i.u8()?;
                     (t.loot, t.exact, t.void) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
                     for _ in 0..i.u32()? { t.hurts.push(i.u32()?); }
-                    for _ in 0..i.u32()? { t.deeds.push((i.u32()?, take_event(i)?)); }
+                    for _ in 0..i.u32()? { t.deeds.push(Deed { t: i.u32()?, run: t.by, event: take_event(i)? }); }
+                    for d in &mut t.deeds { d.run = i.u32().unwrap_or(d.run); }
                 }
                 if at >= self.tracks.len() { self.tracks.resize(at + 1, Track::default()) }
                 self.tracks[at] = t;
@@ -663,7 +674,7 @@ mod tests {
         s.echoes.push(e);
         s.next_number = 8;
         s.set_check(Checkpoint { name: "fort".into(), tick: 100, slots: vec![(0, stone), (40, stone)], effects: vec![Effect { id: stone, duration: 9, amplifier: 1 }], health: 13.5, ender: vec![(3, stone)], mode: 1, ..Checkpoint::default() });
-        s.tracks.push(Track { kind: stone, uuid: 7 << 70 | 5, dim: 1, start: 50, end: 60, fate: Fate::Died, nbt: vec![1, 2], steps: vec![step(50, 1.0)], deeds: vec![(60, Event::Blast { dim: 1, pos: [1.0; 3], radius: 6.0 })], hurts: vec![55], by: 7, loot: true, ..Track::default() });
+        s.tracks.push(Track { kind: stone, uuid: 7 << 70 | 5, dim: 1, start: 50, end: 60, fate: Fate::Died, nbt: vec![1, 2], steps: vec![step(50, 1.0)], deeds: vec![Deed { t: 60, run: 3, event: Event::Blast { dim: 1, pos: [1.0; 3], radius: 6.0 } }], hurts: vec![55], by: 7, loot: true, ..Track::default() });
         s.current = "fort".into();
         s
     }
@@ -721,7 +732,7 @@ mod tests {
         f.fate = Fate::Slain;
         k.by = 9;
         k.fate = Fate::Slain;
-        k.deeds = vec![(20, Event::Xp { dim: 1, pos: [0.0; 3], amount: 1 }), (59, Event::Xp { dim: 1, pos: [0.0; 3], amount: 5 })];
+        k.deeds = [(20, 1), (59, 5)].map(|(t, amount)| Deed { t, run: 9, event: Event::Xp { dim: 1, pos: [0.0; 3], amount } }).to_vec();
         let run = Echo { number: 9, ..Echo::default() };
         s.append(&p, &[Record::Track(0, &k), Record::Track(1, &f), Record::Echo(&run), Record::Undo]).unwrap();
         let back = Session::load(&p).unwrap();
