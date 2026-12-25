@@ -56,6 +56,13 @@ impl Fires {
         }
         None
     }
+    /// Whose each fire is, to go back to.
+    pub fn owners(&self) -> HashMap<Spot, u32> {
+        self.owner.clone()
+    }
+    pub fn set_owners(&mut self, owners: HashMap<Spot, u32>) {
+        self.owner = owners;
+    }
     /// The fire behind a change at `spot`; the place itself for one lava lit.
     pub fn cause(&self, spot: Spot, t: u32) -> [i32; 3] {
         self.burner.filter(|(at, s)| *at == t && s.0 == spot.0).map_or(spot.1, |(_, s)| s.1)

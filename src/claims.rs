@@ -7,6 +7,7 @@ pub type Spot = (u8, [i32; 3]);
 pub const ENDER: Spot = (u8::MAX, [0; 3]);
 
 /// `K` is a kind of item.
+#[derive(Clone)]
 pub struct Claims<K> {
     blocks: HashMap<Spot, u32>,
     /// What each run has put into a container and nobody has taken out since.

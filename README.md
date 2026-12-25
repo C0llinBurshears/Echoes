@@ -29,6 +29,9 @@ you put down in run 4 is not broken by run 3's copy a moment later. What a run g
 older copy gets to it and you both have it. Copies pick up their own drops, not yours, and never take out of a chest what
 a newer run put in. A mob a newer run got involved with is no longer hurt by older copies, bosses aside.
 
+**Going back is instant**, to a checkpoint too. Only the first time a checkpoint is used after the world was opened, or
+after `/echo goto`, is everything before it played again, fast.
+
 **Mobs** are recorded the first time they are met and take the same path in every later run. They don't attack
 while they do, though shots they fired are replayed. Hit one or use it and it leaves that path, and what it does
 from then on is its path in every later run: who it chased, where it blew up, what it broke and what dropped.

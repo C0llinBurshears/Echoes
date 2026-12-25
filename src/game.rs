@@ -75,6 +75,17 @@ struct Actor {
     body: Option<Body>,
 }
 
+impl Actor {
+    /// Where the copy of `echo` stands at tick `t`.
+    fn at(echo: &Echo, t: u32) -> Self {
+        let mut a = Self { next: echo.events.partition_point(|(at, _)| *at <= t), dirty: true, ..Self::default() };
+        for (_, e) in &echo.events[..a.next] {
+            if let Event::Equip { slot, item } = e { a.gear[usize::from(*slot).min(5)] = *item }
+        }
+        a
+    }
+}
+
 struct Pending {
     entity: u32,
     kind: String,
@@ -82,8 +93,30 @@ struct Pending {
     tick: u32,
 }
 
+/// Everything as it was at the checkpoint runs start from, next to what `Undo::late` holds: with it a run starts
+/// there at once. Without it, as after the game was closed, all that led up to it is played again first.
+struct Moment {
+    name: String,
+    t: u32,
+    /// The run it was set in the middle of; 0 when it was taken before one.
+    run: u32,
+    claims: Claims<ItemStack>,
+    fires: HashMap<Spot, u32>,
+    queues: [VecDeque<(u32, Event)>; 3],
+    sticky: HashSet<(u8, i32, i32)>,
+    picks: Vec<(u32, u8, [f64; 3], ItemStack)>,
+    lost: HashSet<u16>,
+    ender: Vec<(u32, ItemStack)>,
+    things: Vec<Thing>,
+    /// The levels still to be looked at, each in its own tick.
+    look: [bool; 3],
+}
+
 #[derive(Default)]
 pub struct State {
+    moment: Option<Moment>,
+    /// The checkpoint's things that are still to be put back.
+    things: Vec<Thing>,
     pub tickets: Option<TicketController>,
     phase: Phase,
     /// Ticks the phase has lasted.
@@ -759,6 +792,8 @@ impl State {
         self.clear_bodies(host);
         self.mobs.let_all_go(host);
         self.release_chunks(host);
+        self.forget_moment();
+        self.things.clear();
         self.save_undo(host);
         LISTEN.store(false, Relaxed);
         if matches!(self.phase, Phase::Forward { .. }) {
@@ -804,7 +839,66 @@ impl State {
         }
     }
 
+    /// From here on the world can go back to this very moment, the checkpoint `name`.
+    fn capture(&mut self, host: &dyn Host, name: &str, run: u32) {
+        self.undo.drain();
+        self.undo.late = Some(Box::default());
+        self.moment = Some(Moment {
+            name: name.to_owned(),
+            t: self.t,
+            run,
+            claims: self.claims.clone(),
+            fires: self.fires.owners(),
+            queues: self.queues.clone(),
+            sticky: self.sticky.clone(),
+            picks: self.picks.clone(),
+            lost: self.mobs.lost(),
+            ender: self.owner.and_then(|p| p.ender_chest(host)).unwrap_or_default().into_iter().collect(),
+            things: self.things.clone(),
+            look: [true; 3],
+        });
+    }
+    fn forget_moment(&mut self) {
+        self.moment = None;
+        self.undo.late = None;
+    }
+    /// Copy `number` goes: what is known of the checkpoint holds only if that began there.
+    fn doubt_moment(&mut self, number: u32) {
+        let after = self.moment.as_ref().zip(self.session.as_ref())
+            .is_some_and(|(m, s)| s.echoes.iter().any(|e| e.number == number && e.start > m.t));
+        if !after { self.forget_moment() }
+    }
+    /// Takes up everything where it stood at the checkpoint.
+    fn recall(&mut self, host: &mut dyn ServerHost) {
+        let (Some(m), Some(s)) = (&self.moment, &self.session) else { return };
+        let t = m.t;
+        self.t = t;
+        self.claims = m.claims.clone();
+        self.fires.set_owners(m.fires.clone());
+        self.queues = m.queues.clone();
+        self.sticky = m.sticky.clone();
+        self.picks = m.picks.clone();
+        self.things = m.things.clone();
+        self.mobs.set_lost(m.lost.clone());
+        self.next_deed = self.deeds.partition_point(|d| d.0 <= t);
+        for (echo, actor) in s.echoes.iter().zip(&mut self.actors) { *actor = Actor::at(echo, t) }
+        if let Some(p) = self.owner {
+            for slot in 0..27 {
+                let stack = m.ender.iter().find(|(i, _)| *i == slot).map(|(_, s)| s.clone());
+                let _ = p.set_ender_chest_slot(host, slot, stack);
+            }
+        }
+    }
+
     fn restart(&mut self, host: &mut dyn ServerHost) {
+        // A checkpoint set in a run that was then thrown away holds what that run did.
+        let known = self.moment.as_ref().zip(self.session.as_ref()).is_some_and(|(m, s)| m.name == s.current
+            && (m.run == 0 || s.echoes.iter().any(|e| e.number == m.run))
+            // Over before it was looked at.
+            && s.check(&s.current).is_some_and(|c| !m.look[usize::from(c.dim).min(2)]));
+        if !known { self.forget_moment() }
+        if let Some(m) = &mut self.moment { m.look = [false; 3] }
+        self.things.clear();
         self.clear_bodies(host);
         self.ended = false;
         self.run = Echo::default();
@@ -827,15 +921,25 @@ impl State {
         self.actors = (0..n).map(|_| Actor::default()).collect();
         self.undo.rewind();
         self.stale = [true; 3];
-        let time = self.session.as_ref().map_or(0, |s| s.clock);
+        let time = self.session.as_ref().map_or(0, |s| s.clock) + self.moment.as_ref().map_or(0, |m| i64::from(m.t));
         for line in [format!("execute in minecraft:overworld run time set {time}"), "execute in minecraft:overworld run weather clear".into()] {
             host.commands().run_command(&line);
         }
+        let near = self.near_start(host);
         if let Some(p) = self.owner {
-            p.set_game_mode(host, GameMode::Spectator);
+            if !near { p.set_game_mode(host, GameMode::Spectator); }
             self.strip(host, p);
         }
-        self.go(Phase::Reset { there: 0 });
+        self.recall(host);
+        self.go(Phase::Reset { there: if near { 3 } else { 0 } });
+    }
+    /// Whether the player is so close to where the run starts that their game has the ground there.
+    fn near_start(&self, host: &dyn ServerHost) -> bool {
+        let (Some(p), Some(c)) = (self.owner, self.session.as_ref().and_then(|s| s.check(&s.current))) else { return false };
+        let name = DIMS[usize::from(c.dim).min(2)];
+        p.dimension(host).is_some_and(|d| d.to_string() == name)
+            && p.entity().position(host).is_some_and(|at| dist2([at[0], 0.0, at[2]], [c.pos[0], 0.0, c.pos[2]]) < 64.0 * 64.0)
+            && host.level(name).is_some_and(|l| l.is_loaded(host, block_at(c.pos)))
     }
 
     /// Lists what the mobs will do to the world this time, and every blast.
@@ -945,6 +1049,11 @@ impl State {
     fn hold_chunks(&mut self, host: &mut dyn ServerHost) {
         let (Some(tickets), Some(s)) = (self.tickets, &self.session) else { return };
         let mut want = self.sticky.clone();
+        // And those where the next run starts, so that it can at once.
+        if let Some(c) = s.check(&s.current) {
+            let (d, x, z) = chunk_of(c.dim.min(2), block_at(c.pos));
+            want.extend((-2..=2).flat_map(|dx| (-2..=2).map(move |dz| (d, x + dx, z + dz))));
+        }
         let from = self.t;
         let mut lying = Vec::new();
         for e in self.coming(s, from + AHEAD) {
@@ -1033,7 +1142,7 @@ impl State {
             if here { player.entity().teleport_to(host, c.pos, Some(c.rot)); }
             else { player.entity().teleport_to_level(host, name, c.pos, Some(c.rot)); }
             self.hold_chunks(host);
-            return;
+            if there < 3 { return }
         }
         let ready = here && !self.stale[usize::from(dim)] && host.level(name)
             .is_some_and(|l| l.is_loaded(host, block_at(c.pos)) && !self.undo.busy(host, l, dim));
@@ -1048,7 +1157,7 @@ impl State {
             return;
         }
         self.target = c.tick;
-        if self.target == 0 {
+        if self.t >= self.target {
             self.begin(host);
         } else {
             host.commands().run_command("tick sprint 1000000");
@@ -1065,6 +1174,7 @@ impl State {
         self.restore(host, player, &c);
         player.set_game_mode(host, match c.mode { 1 => GameMode::Creative, 2 => GameMode::Adventure, _ => GameMode::Survival });
         self.anchor = c.pos;
+        if c.tick > 0 && self.moment.is_none() { self.capture(host, &c.name, 0) }
         self.run = Echo { start: self.t + 1, ..Echo::default() };
         if let Some(s) = &self.session { self.mobs.mark(s) }
         self.go(Phase::Play { moving: false });
@@ -1145,6 +1255,7 @@ impl State {
             s.current = name.clone();
         }
         self.save(host, &[Record::Check(&c), Record::Current(&name)]);
+        self.capture(host, &name, self.number());
         say(host, player, format!("Checkpoint {name} at {}. New runs start here; /echo goto start goes back to the beginning.", clock(self.t)));
     }
 
@@ -1159,7 +1270,13 @@ impl State {
         if self.stale[usize::from(dim)] { return }
         self.record_loot(host);
         self.mobs.killer = self.owner.filter(|p| p.level(host) == Some(level)).map(PlayerRef::entity);
+        let playing = matches!(self.phase, Phase::Play { .. });
+        if let Some(m) = &mut self.moment && std::mem::take(&mut m.look[usize::from(dim)]) && playing && t <= m.t + 2 {
+            m.things.extend(self.mobs.things(host, level, dim));
+            self.undo.look(host, level, dim);
+        }
         let Some(s) = &mut self.session else { return };
+        if playing && !self.things.is_empty() { self.mobs.revive(host, level, dim, s, t, &mut self.things) }
         match self.phase {
             Phase::Play { moving: true } => self.mobs.tick(host, level, dim, s, t, self.run.start),
             Phase::Play { moving: false } => self.mobs.idle(host, level, dim, s, t),
@@ -1481,7 +1598,7 @@ impl State {
                 let _ = player.action_bar(host, Text::literal(format!("Rewinding to {}   {}", clock(self.target), clock(self.t))));
             },
             Phase::Off => {}
-            Phase::Reset { .. } => { let _ = player.action_bar(host, Text::literal("Going back...")); }
+            Phase::Reset { .. } => if self.waited > 10 { let _ = player.action_bar(host, Text::literal("Going back...")); }
         }
     }
 
@@ -1525,6 +1642,7 @@ impl State {
             },
             "undo" => {
                 if !self.playing() { return say(host, player, "Wait for the run to start.") }
+                if let Some(n) = self.session.as_ref().and_then(|s| Some(s.echoes.last()?.number)) { self.doubt_moment(n) }
                 let Some(gone) = self.session.as_mut().and_then(|s| {
                     let n = s.echoes.last()?.number;
                     s.remove(n).then_some(n)
@@ -1564,6 +1682,7 @@ impl State {
             "delete" if name != Some("everything") => {
                 if !self.playing() { return say(host, player, "Wait for the run to start.") }
                 let Some(number) = name.and_then(|n| n.parse().ok()) else { return };
+                self.doubt_moment(number);
                 if !self.session.as_mut().is_some_and(|s| s.remove(number)) {
                     return say(host, player, format!("There is no copy {number}. /echo list shows them."));
                 }
@@ -1776,6 +1895,14 @@ mod tests {
         assert_eq!(s.run.events, [(101, Event::Swing)]);
     }
 
+    #[test]
+    fn a_copy_is_picked_up_where_it_stood() {
+        let wear = |t, item| (t, Event::Equip { slot: 4, item });
+        let echo = Echo { number: 1, start: 1, events: vec![wear(1, 3), wear(9, 5), (9, Event::Swing), wear(10, 7)], ..Echo::default() };
+        let a = Actor::at(&echo, 9);
+        assert_eq!((a.next, a.gear[4]), (3, 5));
+        assert_eq!(Actor::at(&echo, 0).next, 0);
+    }
     #[test]
     fn each_copy_acts_on_its_own_ticks_only_once() {
         let mut host = FakeHost::new();

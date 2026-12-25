@@ -76,20 +76,25 @@ pub struct Undo<S = BlockState> {
     /// Chunks waiting to be put back: those not loaded wait until they are.
     due: HashSet<Key>,
     unsaved: Vec<(u8, [i32; 3])>,
+    /// The same from a checkpoint on: with it, going back there doesn't lead through the beginning.
+    pub late: Option<Box<Undo<S>>>,
 }
 
 const MAGIC: &[u8; 8] = b"ECHUNDO1";
 
 impl<S> Default for Undo<S> {
     fn default() -> Self {
-        Self { base: HashMap::new(), dirty: HashSet::new(), due: HashSet::new(), unsaved: Vec::new() }
+        Self { base: HashMap::new(), dirty: HashSet::new(), due: HashSet::new(), unsaved: Vec::new(), late: None }
     }
 }
-impl<S> Undo<S> {
+impl<S: Clone> Undo<S> {
     pub fn knows(&self, dim: u8, pos: [i32; 3]) -> bool {
-        self.base.get(&chunk_of(dim, pos)).is_some_and(|c| c.contains_key(&pos))
+        self.base.get(&chunk_of(dim, pos)).is_some_and(|c| c.contains_key(&pos)) && self.late.as_ref().is_none_or(|l| l.knows(dim, pos))
     }
     pub fn note(&mut self, c: Change<S>) {
+        if let Some(late) = &mut self.late {
+            late.note(Change { dim: c.dim, pos: c.pos, old: c.old.clone(), data: c.data.clone() });
+        }
         let key = chunk_of(c.dim, c.pos);
         self.dirty.insert(key);
         if let std::collections::hash_map::Entry::Vacant(e) = self.base.entry(key).or_default().entry(c.pos) {
@@ -99,10 +104,14 @@ impl<S> Undo<S> {
     }
     /// From here every changed chunk goes back to how it was.
     fn turn_back(&mut self) {
-        self.due.extend(self.dirty.drain());
+        match &mut self.late {
+            // Those chunks still differ from the beginning, so here they stay marked.
+            Some(late) => late.turn_back(),
+            None => self.due.extend(self.dirty.drain()),
+        }
     }
     pub fn waits(&self, key: Key) -> bool {
-        self.due.contains(&key)
+        self.due.contains(&key) || self.late.as_ref().is_some_and(|l| l.waits(key))
     }
 }
 
@@ -118,21 +127,37 @@ impl Undo {
     /// Whether a loaded chunk of `level` still has to be put back.
     pub fn busy(&self, host: &dyn ServerHost, level: LevelRef, dim: u8) -> bool {
         self.due.iter().any(|k| k.0 == dim && level.is_loaded(host, [k.1 * 16, 64, k.2 * 16]))
+            || self.late.as_ref().is_some_and(|l| l.busy(host, level, dim))
     }
     /// Puts back the loaded chunks of the level in place, some thousands of blocks a tick.
     pub fn put_back(&mut self, host: &mut dyn ServerHost, level: LevelRef, dim: u8) {
+        self.put_some_back(host, level, dim, &mut 60_000);
+        if let Some(late) = &mut self.late { late.put_some_back(host, level, dim, &mut 60_000) }
+    }
+    /// Every block with something in it that the loop has changed, as it is at the checkpoint: a furnace goes on
+    /// burning without a word.
+    pub fn look(&mut self, host: &dyn Host, level: LevelRef, dim: u8) {
+        let Some(late) = &mut self.late else { return };
+        for pos in self.base.iter().filter(|(k, _)| k.0 == dim).flat_map(|(_, c)| c.keys()) {
+            if late.knows(dim, *pos) { continue }
+            let (Some(old), Some(b)) = (level.block_state(host, *pos), host.block_entity(level, *pos)) else { continue };
+            if let Some(data) = b.data(host) { late.note(Change { dim, pos: *pos, old, data: Some(data) }) }
+        }
+    }
+    fn put_some_back(&mut self, host: &mut dyn ServerHost, level: LevelRef, dim: u8, budget: &mut i32) {
+        if self.due.is_empty() { return }
         let ready: Vec<Key> = self.due.iter().copied()
             .filter(|k| k.0 == dim && level.is_loaded(host, [k.1 * 16, 64, k.2 * 16])).collect();
         let flags = BlockUpdateFlags::CLIENTS | BlockUpdateFlags::KNOWN_SHAPE | BlockUpdateFlags::SUPPRESS_DROPS
             | BlockUpdateFlags::SKIP_BLOCK_ENTITY_SIDE_EFFECTS | BlockUpdateFlags::SKIP_ON_PLACE;
-        let mut budget = 6000i32;
         let fire = host.block_key("minecraft:fire");
         QUIET.store(true, Relaxed);
         for key in ready {
-            if budget <= 0 { break }
+            if *budget <= 0 { break }
             for (pos, (state, data)) in self.base.get(&key).into_iter().flatten() {
-                budget -= 1;
+                *budget -= 1;
                 if level.block_state(host, *pos) != Some(*state) {
+                    *budget -= 5;
                     let _ = level.set_block(host, *pos, *state, flags);
                     // Put back like this it has no tick coming, and would burn forever. The mod's own hook only
                     // sets the next one, as the state is locked.
@@ -141,6 +166,7 @@ impl Undo {
                 if let Some(data) = data
                     && let Some(b) = host.block_entity(level, *pos)
                 {
+                    *budget -= 5;
                     let _ = b.replace_data(host, data.clone());
                 }
             }
@@ -274,6 +300,30 @@ struct Mark {
     by: u32,
     fate: Fate,
     loot: bool,
+}
+
+/// Something at a checkpoint that a level's blocks don't hold.
+#[derive(Clone)]
+pub struct Thing {
+    dim: u8,
+    kind: String,
+    pos: [f64; 3],
+    nbt: Compound,
+    what: What,
+}
+#[derive(Clone)]
+enum What {
+    Mob { track: u16, free: bool },
+    Vehicle,
+    Loose,
+}
+/// What a run leaves lying or flying about.
+fn loose(kind: &str) -> bool {
+    matches!(kind.trim_start_matches("minecraft:"),
+        "item" | "experience_orb" | "arrow" | "spectral_arrow" | "trident" | "snowball" | "egg" | "ender_pearl"
+        | "eye_of_ender" | "splash_potion" | "lingering_potion" | "experience_bottle" | "firework_rocket" | "fireball"
+        | "small_fireball" | "dragon_fireball" | "wither_skull" | "wind_charge" | "breeze_wind_charge" | "shulker_bullet"
+        | "llama_spit" | "tnt" | "falling_block" | "area_effect_cloud" | "evoker_fangs" | "mannequin")
 }
 
 pub fn fighter(kind: &str) -> bool {
@@ -427,17 +477,66 @@ impl Mobs {
 
     /// Takes away what the last run left: every mob comes back from its track, and items from the copies.
     /// False when the level can't be read this tick.
+    /// What moves about in a level now, to be put there again by `revive`.
+    pub fn things(&self, host: &mut dyn ServerHost, level: LevelRef, dim: u8) -> Vec<Thing> {
+        let mut out = Vec::new();
+        for e in level.all_entities(host).unwrap_or_default() {
+            let Some(kind) = e.kind(host).map(|k| k.id(host)) else { continue };
+            let what = if let Some(l) = self.live.iter().find(|l| l.entity == e) {
+                What::Mob { track: l.track, free: l.free }
+            } else if self.vehicles.contains(&e.id()) {
+                What::Vehicle
+            } else if loose(&kind) && kind != BODY {
+                What::Loose
+            } else {
+                continue;
+            };
+            if e.is_alive(host) == Some(false) { continue }
+            let (Some(pos), Some(mut nbt)) = (e.position(host), e.nbt(host)) else { continue };
+            for key in ["Passengers", "leash", "Pos", "id"] { nbt.remove(&key.into()); }
+            out.push(Thing { dim, kind, pos, nbt, what });
+        }
+        out
+    }
+    /// Puts the things of a checkpoint back, those in chunks that are not loaded once they are.
+    pub fn revive(&mut self, host: &mut dyn ServerHost, level: LevelRef, dim: u8, s: &Session, t: u32, things: &mut Vec<Thing>) {
+        things.retain(|x| {
+            if x.dim != dim { return true }
+            if !level.is_loaded(host, block_at(x.pos)) { return true }
+            let track = match x.what {
+                What::Mob { track, .. } => Some(self.newest(s, track)),
+                _ => None,
+            };
+            if let Some(track) = track {
+                let over = s.tracks.get(usize::from(track)).is_none_or(|k| k.void || (t > k.end && k.fate != Fate::Open));
+                if over || self.dead.contains(&track) || self.live.iter().any(|l| l.track == track) { return false }
+            }
+            let Some(entity) = summon(host, dim, &x.kind, x.pos, x.nbt.clone()) else { return false };
+            match (track, &x.what) {
+                (Some(track), What::Mob { free, .. }) => {
+                    if !fighter(&x.kind) { pause(host, entity, true) }
+                    self.held.insert(entity.id());
+                    self.live.push(Live { entity, dim, track, new: false, free: *free, wake: false, lit: false, step: usize::MAX });
+                }
+                (_, What::Vehicle) => { self.vehicles.insert(entity.id()); }
+                _ => {}
+            }
+            false
+        });
+    }
+    pub fn lost(&self) -> HashSet<u16> {
+        self.dead.clone()
+    }
+    pub fn set_lost(&mut self, dead: HashSet<u16>) {
+        self.dead = dead;
+    }
+
     pub fn sweep(&mut self, host: &mut dyn ServerHost, level: LevelRef) -> bool {
         let Some(all) = level.all_entities(host) else { return false };
         for e in all {
             let Some(kind) = e.kind(host).map(|k| k.id(host)) else { continue };
-            let loose = matches!(kind.trim_start_matches("minecraft:"),
-                "item" | "experience_orb" | "arrow" | "spectral_arrow" | "trident" | "snowball" | "egg" | "ender_pearl"
-                | "eye_of_ender" | "splash_potion" | "lingering_potion" | "experience_bottle" | "firework_rocket" | "fireball"
-                | "small_fireball" | "dragon_fireball" | "wither_skull" | "wind_charge" | "breeze_wind_charge" | "shulker_bullet"
-                | "llama_spit" | "tnt" | "falling_block" | "area_effect_cloud" | "evoker_fangs" | "mannequin");
             if kind == "minecraft:player" || kind == DRAGON { continue }
-            if loose || self.vehicles.remove(&e.id()) || host.mob(e).is_some() { e.discard(host); }
+            if loose(&kind) || self.vehicles.remove(&e.id()) || host.mob(e).is_some() { e.discard(host); }
         }
         true
     }
@@ -646,6 +745,23 @@ pub fn dim_at(host: &dyn Host, level: LevelRef) -> Option<u8> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_checkpoint_is_gone_back_to_without_the_beginning() {
+        let at = |x: i32| Change { dim: 0, pos: [x, 64, 0], old: 0u8, data: None };
+        let mut u = Undo::<u8>::default();
+        u.note(at(1));
+        u.late = Some(Box::default());
+        u.note(Change { old: 7, ..at(1) });
+        u.note(Change { old: 5, ..at(40) });
+        assert!(u.knows(0, [1, 64, 0]) && !u.knows(0, [2, 64, 0]));
+        u.turn_back();
+        assert!(u.due.is_empty() && u.waits((0, 0, 0)) && u.waits((0, 2, 0)));
+        let late = u.late.take().unwrap();
+        assert_eq!(late.base[&(0, 0, 0)][&[1, 64, 0]].0, 7, "as it was at the checkpoint");
+        // The beginning is still known, for when it is asked for.
+        u.turn_back();
+        assert_eq!((u.base[&(0, 0, 0)][&[1, 64, 0]].0, u.due.len()), (0, 2));
+    }
     #[test]
     fn only_something_new_takes_a_mob_off_its_path() {
         let k = Track { hurts: vec![100], ..Track::default() };
