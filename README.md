@@ -32,6 +32,10 @@ only spawn where and when no earlier run has been.
 
 **Explosions** are replayed with their flash, their crater and the blocks they dropped, and hurt you if you stand there.
 
+**Fire** burns by itself the first time and spreads the same way in every later run, lava's fires too. Put one out and
+what it would have burnt is spared; build or dig beside one, or light your own, and it burns by itself again, and that is
+how it goes from then on.
+
 **Not replayed:** villager trades, taming and riding, boats and minecarts. The ender dragon and its crystals don't
 come back between runs.
 

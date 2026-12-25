@@ -126,6 +126,7 @@ impl Undo {
         let flags = BlockUpdateFlags::CLIENTS | BlockUpdateFlags::KNOWN_SHAPE | BlockUpdateFlags::SUPPRESS_DROPS
             | BlockUpdateFlags::SKIP_BLOCK_ENTITY_SIDE_EFFECTS | BlockUpdateFlags::SKIP_ON_PLACE;
         let mut budget = 6000i32;
+        let fire = host.block_key("minecraft:fire");
         QUIET.store(true, Relaxed);
         for key in ready {
             if budget <= 0 { break }
@@ -133,6 +134,9 @@ impl Undo {
                 budget -= 1;
                 if level.block_state(host, *pos) != Some(*state) {
                     let _ = level.set_block(host, *pos, *state, flags);
+                    // Put back like this it has no tick coming, and would burn forever. The mod's own hook only
+                    // sets the next one, as the state is locked.
+                    if fire == Some(state.block()) { level.block_tick(host, *pos); }
                 }
                 if let Some(data) = data
                     && let Some(b) = host.block_entity(level, *pos)
@@ -604,7 +608,11 @@ impl Mobs {
 pub fn spawn_allowed(s: &Session, dim: u8, pos: [f64; 3], t: u32, player: Option<[f64; 3]>) -> bool {
     // This close to the player nothing spawns by itself: an egg, a calf, a spawner.
     if player.is_some_and(|p| dist2(p, pos) < 24.0 * 24.0) { return true }
-    !s.echoes.iter().filter_map(|e| e.frame(t)).any(|f| {
+    !watched(s, dim, pos, t)
+}
+/// Whether an earlier run had this place loaded at this moment.
+pub fn watched(s: &Session, dim: u8, pos: [f64; 3], t: u32) -> bool {
+    s.echoes.iter().filter_map(|e| e.frame(t)).any(|f| {
         let d = [f64::from(f.pos[0]) - pos[0], f64::from(f.pos[2]) - pos[2]];
         f.dim == dim && d[0] * d[0] + d[1] * d[1] < 128.0 * 128.0
     })

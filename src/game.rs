@@ -1,4 +1,5 @@
 //! The loop itself: recording the player, starting the world over, and acting out the earlier runs.
+use crate::fire::Fires;
 use crate::model::*;
 use crate::world::*;
 use mod_api::*;
@@ -25,6 +26,7 @@ pub const COMMANDS: [&str; 13] = [
 /// bounce the same way twice.
 const REACH: f64 = 4.0;
 const PATIENCE: u32 = 30;
+const FIRE: &str = "minecraft:fire";
 const BAR: &str = "echoes:timer";
 const TAG: &str = "echoes_copy";
 /// The bar fills up over ten minutes, the video's limit. Nothing ends when it is full.
@@ -91,7 +93,9 @@ pub struct State {
     path: PathBuf,
     run: Echo,
     actors: Vec<Actor>,
-    queues: [VecDeque<Event>; 3],
+    /// What is to be done in each dimension, with the run whose doing it is; 0 for a mob's.
+    queues: [VecDeque<(u32, Event)>; 3],
+    fires: Fires,
     chunks: HashSet<(u8, i32, i32)>,
     sticky: HashSet<(u8, i32, i32)>,
     states: HashMap<u32, Option<BlockState>>,
@@ -238,8 +242,37 @@ impl State {
 
     pub fn record_block(&mut self, dim: impl std::fmt::Debug + PartialEq + Copy, pos: [i32; 3], state: &str) {
         let Some(dim) = dim_of(dim) else { return };
+        let (t, number) = (self.t.max(self.run.start), self.session.as_ref().map_or(1, |s| s.next_number));
+        for pos in self.fires.stir((dim, pos), t, number) { self.record_event(Event::Free { dim, pos }) }
+        if name_of(state) == FIRE { self.fires.take((dim, pos), number) }
         let state = self.text(state);
         self.record_event(Event::Block { dim, pos, state });
+    }
+
+    /// A fire's tick: how long it is to wait for its next one instead; none to let it burn.
+    pub fn fire_tick(&mut self, dim: impl std::fmt::Debug + PartialEq + Copy, pos: [i32; 3]) -> Option<i32> {
+        if self.phase == Phase::Off { return None }
+        // It has to wait for the clock.
+        if !self.watching() { return Some(20) }
+        self.fires.tick((dim_of(dim)?, pos), self.t)
+    }
+    /// Whether lava may light a fire: not where an earlier run already saw what it lit, unless there is something new.
+    pub fn lava_lights(&mut self, dim: impl std::fmt::Debug + PartialEq + Copy, pos: [i32; 3]) -> bool {
+        if self.phase == Phase::Off { return true }
+        let (Some(s), Some(dim)) = (&self.session, dim_of(dim)) else { return true };
+        if !self.watching() || (watched(s, dim, pos.map(f64::from), self.t) && !self.fires.worked_near((dim, pos))) { return false }
+        self.fires.lava((dim, pos), self.t);
+        true
+    }
+    pub fn record_burn(&mut self, dim: impl std::fmt::Debug + PartialEq + Copy, pos: [i32; 3], old: &str, new: &str) {
+        let Some(dim) = dim_of(dim) else { return };
+        // Growing older is no news.
+        if name_of(old) == name_of(new) { return }
+        let number = self.session.as_ref().map_or(1, |s| s.next_number);
+        let from = self.fires.cause((dim, pos), self.t);
+        if name_of(new) == FIRE { self.fires.take((dim, pos), number) }
+        let (old, new) = (self.text(old), self.text(new));
+        self.record_event(Event::Burn { dim, pos, from, old, new });
     }
 
     /// What mobs and blasts did to the world: a replayed mob doesn't do it again itself.
@@ -709,6 +742,7 @@ impl State {
         self.record_loot(host);
         self.flush_drops(host);
         let mut run = std::mem::take(&mut self.run);
+        run.events.extend(self.fires.finish());
         run.events.sort_by_key(|(t, _)| *t);
         let Some(s) = &mut self.session else { return };
         // Under a second is a slip, not a run.
@@ -768,7 +802,9 @@ impl State {
     /// Lists what the mobs will do to the world this time, and every blast.
     fn plan(&mut self) {
         (self.deeds, self.next_deed, self.blasts) = (Vec::new(), 0, Vec::new());
+        self.fires = Fires::default();
         let Some(s) = &self.session else { return };
+        self.fires = Fires::plan(&s.echoes);
         let mut blast = |t: u32, e: &Event| if let Event::Blast { dim, pos, .. } = e { self.blasts.push((t, *dim, *pos)) };
         for (i, k) in s.tracks.iter().enumerate() {
             if k.void || self.mobs.newest(s, i as u16) != i as u16 { continue }
@@ -826,7 +862,7 @@ impl State {
         let due: Vec<Event> = self.coming(s, self.t).cloned().collect();
         self.next_deed = self.deeds.partition_point(|d| d.0 <= self.t);
         for e in due {
-            if let Some((dim, _)) = e.place() && let Some(q) = self.queues.get_mut(usize::from(dim)) { q.push_back(e) }
+            if let Some((dim, _)) = e.place() && let Some(q) = self.queues.get_mut(usize::from(dim)) { q.push_back((0, e)) }
         }
         for (echo, actor) in s.echoes.iter().zip(&mut self.actors) {
             while let Some((t, event)) = echo.events.get(actor.next) {
@@ -842,7 +878,7 @@ impl State {
                     other => if let Some((dim, _)) = other.place()
                         && let Some(q) = self.queues.get_mut(usize::from(dim))
                     {
-                        q.push_back(other.clone());
+                        q.push_back((echo.number, other.clone()));
                     },
                 }
             }
@@ -1095,16 +1131,16 @@ impl State {
         if let Some(p) = here { self.record_menu(host, p) }
         let queue = std::mem::take(&mut self.queues[usize::from(dim)]);
         let mut late = HashSet::new();
-        for e in queue {
+        for (run, e) in queue {
             let Some((_, pos)) = e.place() else { continue };
             let chunk = chunk_of(dim, pos);
             // Order matters inside a chunk: what follows a waiting event there waits with it.
             if late.contains(&chunk) || self.undo.waits(chunk) || !level.is_loaded(host, pos) {
                 late.insert(chunk);
-                self.queues[usize::from(dim)].push_back(e);
+                self.queues[usize::from(dim)].push_back((run, e));
                 continue;
             }
-            self.act(host, level, dim, &e);
+            self.act(host, level, dim, run, &e);
         }
         self.record_loot(host);
         self.pick_up(host, level, dim);
@@ -1112,7 +1148,7 @@ impl State {
         self.move_bodies(host, level, dim);
     }
 
-    fn act(&mut self, host: &mut dyn ServerHost, level: LevelRef, dim: u8, e: &Event) {
+    fn act(&mut self, host: &mut dyn ServerHost, level: LevelRef, dim: u8, run: u32, e: &Event) {
         if let Event::Put { at: Store::Block { pos, .. }, .. } | Event::Take { at: Store::Block { pos, .. }, .. } = e {
             self.note_box(host, level, dim, *pos);
         }
@@ -1125,6 +1161,7 @@ impl State {
                 if old == new { return }
                 let was = host.block_state_string(old).unwrap_or_default();
                 let (from, to) = (name_of(&was), name_of(&text));
+                if to == FIRE { self.fires.take((dim, *pos), run) }
                 let empty = matches!(to, "minecraft:air" | "minecraft:cave_air" | "minecraft:water" | "minecraft:lava");
                 if empty && !matches!(from, "minecraft:air" | "minecraft:cave_air" | "minecraft:water" | "minecraft:lava") {
                     let _ = level.block_break_effect(host, *pos, old);
@@ -1178,6 +1215,17 @@ impl State {
             Event::Blast { pos, radius, .. } => {
                 let _ = level.explode(host, None, *pos, *radius, false, ExplosionInteraction::None, ExplosionSettings::default());
             }
+            Event::Burn { pos, from, old, new, .. } => {
+                // Only while the fire it came from burns, on what it burnt then: put out in time, it spares the rest.
+                let name = |p: [i32; 3]| level.block_state(host, p).and_then(|b| host.block_state_string(b)).unwrap_or_default();
+                let (was, to) = (s.text(*old), s.text(*new).to_owned());
+                let lava = from == pos && name_of(&to) == FIRE;
+                if !self.fires.follows((dim, *from), run) || name_of(&name(*pos)) != name_of(was) || !(lava || name_of(&name(*from)) == FIRE) { return }
+                let Some(state) = *self.states.entry(*new).or_insert_with(|| host.block_state_id(&to)) else { return };
+                if name_of(&to) == FIRE { self.fires.take((dim, *pos), run) }
+                let _ = level.set_block(host, *pos, state, BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS);
+            }
+            Event::Free { pos, .. } => self.fires.take((dim, *pos), run),
             Event::Xp { pos: [x, y, z], amount, .. } => { let _ = level.award_experience(host, *x, *y, *z, *amount); }
             Event::Crystal { pos } => {
                 let near = level.entities_in(host, pos.map(|v| v - 2.0), pos.map(|v| v + 2.0)).unwrap_or_default();
@@ -1516,6 +1564,7 @@ impl State {
             }
         }
         self.stale = [false; 3];
+        self.plan();
         self.begin(host);
         say(host, player, "Recording. Die or /echo end to finish the run; the world then goes back to how it is now.");
     }

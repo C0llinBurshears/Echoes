@@ -1,12 +1,13 @@
 //! Echoes: a time loop. Every run is recorded, dying puts the world back as it was, and each
 //! earlier run is played back by a copy of the player that does the same things at the same moments.
+mod fire;
 mod game;
 mod model;
 mod world;
 
 use mod_api::*;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 pub const ID: &str = "echoes";
 const KEYS: [(&str, &str, u8); 3] = [
@@ -17,7 +18,7 @@ const KEYS: [(&str, &str, u8); 3] = [
 
 #[derive(Default)]
 struct Echoes {
-    state: Mutex<game::State>,
+    state: Arc<Mutex<game::State>>,
     /// Keys pressed in the window, for the server thread of the same game to act on.
     pressed: AtomicU8,
 }
@@ -36,11 +37,30 @@ impl Echoes {
         self.held().filter(|s| s.playing())
     }
     fn held(&self) -> Option<MutexGuard<'_, game::State>> {
-        match self.state.try_lock() {
-            Ok(s) => Some(s),
-            Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
-            Err(std::sync::TryLockError::WouldBlock) => None,
-        }
+        held(&self.state)
+    }
+}
+
+fn held(state: &Mutex<game::State>) -> Option<MutexGuard<'_, game::State>> {
+    match state.try_lock() {
+        Ok(s) => Some(s),
+        Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+/// Every fire block's ticks.
+struct Flames(Arc<Mutex<game::State>>);
+
+#[mod_api::horizon_part]
+impl BlockPart for Flames {
+    fn tick_block(&self, level: &mut dyn LevelWriteHost, event: &mut TickBlockEvent) -> Flow {
+        // Locked, it is the mod asking for a fire's next tick.
+        let pos = [event.pos.x, event.pos.y, event.pos.z];
+        let wait = held(&self.0).map_or(Some(20), |mut s| s.fire_tick(event.dimension, pos));
+        let Some(wait) = wait else { return Flow::Continue };
+        level.schedule_block_tick(pos, event.state.block(), wait);
+        Flow::Cancel
     }
 }
 
@@ -48,6 +68,8 @@ impl Echoes {
 impl Hooks for Echoes {
     fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
         self.state().tickets = Some(r.register_ticket_controller_with_footprint("echoes:copies", false, TicketFootprint::Compact1x1));
+        let fire = r.block_key("minecraft:fire");
+        r.block_part(fire, Flames(self.state.clone()));
         for (id, key, _) in KEYS {
             r.register_key_mapping(
                 KeyRegistration::new(id, key)
@@ -118,6 +140,14 @@ impl Hooks for Echoes {
             old: event.old,
             data: event.old_block_entity.clone(),
         }));
+        if *event.cause == BlockChangeCause::Fire {
+            if let Some(mut s) = self.watching()
+                && let (Some(old), Some(new)) = (level.state_string(event.old), level.state_string(event.new))
+            {
+                s.record_burn(event.dimension, pos, &old, &new);
+            }
+            return;
+        }
         let mine = match event.cause {
             BlockChangeCause::Player { uuid } => Some((true, *uuid)),
             // A falling block and a wither do it again by themselves.
@@ -135,6 +165,12 @@ impl Hooks for Echoes {
             Some((false, uuid)) => s.record_ruin(event.dimension, pos, &state, Some(uuid)),
             None => s.record_ruin(event.dimension, pos, &state, None),
         }
+    }
+
+    fn block_ignite(&self, _: &dyn LevelHost, event: &mut BlockIgniteEvent<'_>) -> Flow {
+        if event.cause != "lava" { return Flow::Continue }
+        let ok = self.held().is_some_and(|mut s| s.lava_lights(event.dimension, [event.pos.x, event.pos.y, event.pos.z]));
+        if ok { Flow::Continue } else { Flow::Cancel }
     }
 
     fn player_container_open(&self, host: &mut dyn ServerHost, event: &mut PlayerContainerOpenEvent<'_>) {

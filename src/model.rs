@@ -53,6 +53,12 @@ pub enum Event {
     /// An explosion: its look, sound and what it does to the player. The blocks it broke are events of their own.
     Blast { dim: u8, pos: [f64; 3], radius: f32 },
     Xp { dim: u8, pos: [f64; 3], amount: u32 },
+    /// The fire at `from` burnt or lit a block, or went out. From itself, it was lit by lava.
+    Burn { dim: u8, pos: [i32; 3], from: [i32; 3], old: u32, new: u32 },
+    /// The run saw the fire here burn, from the event's tick on.
+    Watch { dim: u8, pos: [i32; 3], until: u32 },
+    /// The player got involved with the fire here, so it no longer burns as earlier runs saw it.
+    Free { dim: u8, pos: [i32; 3] },
 }
 
 impl Event {
@@ -60,7 +66,7 @@ impl Event {
     pub fn place(&self) -> Option<(u8, [i32; 3])> {
         let floor = |p: &[f64; 3]| p.map(|v| v.floor() as i32);
         match self {
-            Event::Block { dim, pos, .. } => Some((*dim, *pos)),
+            Event::Block { dim, pos, .. } | Event::Burn { dim, pos, .. } | Event::Free { dim, pos } => Some((*dim, *pos)),
             Event::Put { at: Store::Block { dim, pos }, .. }
             | Event::Take { at: Store::Block { dim, pos }, .. } => Some((*dim, *pos)),
             Event::Item { dim, pos, .. }
@@ -384,6 +390,9 @@ fn put_event(o: &mut Out, e: &Event) {
         Event::Crystal { pos } => { o.u8(8); o.f64s(*pos); }
         Event::Pick { dim, pos, item } => { o.u8(9); o.u8(*dim); o.f64s(*pos); o.u32(*item); }
         Event::Blast { dim, pos, radius } => { o.u8(10); o.u8(*dim); o.f64s(*pos); o.f32(*radius); }
+        Event::Burn { dim, pos, from, old, new } => { o.u8(12); o.u8(*dim); o.i32s(*pos); o.i32s(*from); o.u32(*old); o.u32(*new); }
+        Event::Watch { dim, pos, until } => { o.u8(13); o.u8(*dim); o.i32s(*pos); o.u32(*until); }
+        Event::Free { dim, pos } => { o.u8(14); o.u8(*dim); o.i32s(*pos); }
         Event::Xp { dim, pos, amount } => { o.u8(11); o.u8(*dim); o.f64s(*pos); o.u32(*amount); }
     }
 }
@@ -401,6 +410,9 @@ fn take_event(i: &mut In) -> Option<Event> {
         9 => Event::Pick { dim: i.u8()?, pos: i.f64s()?, item: i.u32()? },
         10 => Event::Blast { dim: i.u8()?, pos: i.f64s()?, radius: i.f32()? },
         11 => Event::Xp { dim: i.u8()?, pos: i.f64s()?, amount: i.u32()? },
+        12 => Event::Burn { dim: i.u8()?, pos: i.i32s()?, from: i.i32s()?, old: i.u32()?, new: i.u32()? },
+        13 => Event::Watch { dim: i.u8()?, pos: i.i32s()?, until: i.u32()? },
+        14 => Event::Free { dim: i.u8()?, pos: i.i32s()? },
         _ => return None,
     })
 }
@@ -642,6 +654,9 @@ mod tests {
             Event::Pick { dim: 1, pos: [4.5; 3], item: stone },
             Event::Blast { dim: 0, pos: [2.5; 3], radius: 3.0 },
             Event::Xp { dim: 0, pos: [2.5; 3], amount: 5 },
+            Event::Burn { dim: 1, pos: [1, 2, 3], from: [1, -2, 3], old: stone, new: 0 },
+            Event::Watch { dim: 1, pos: [1, 2, 3], until: 90 },
+            Event::Free { dim: 1, pos: [1, 2, 3] },
         ].into_iter().enumerate() {
             e.events.push((101 + t as u32 / 3, ev));
         }
