@@ -33,6 +33,22 @@ pub static LISTEN: AtomicBool = AtomicBool::new(false);
 static QUIET: AtomicBool = AtomicBool::new(false);
 /// The mod itself is making an entity: let it in.
 pub static SUMMONING: AtomicBool = AtomicBool::new(false);
+/// Mobs that die as they did before: what they dropped is in their tracks.
+static LOOT_KNOWN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+pub fn loot_known(entity: u32) -> bool {
+    LOOT_KNOWN.lock().is_ok_and(|k| k.contains(&entity))
+}
+pub enum Loot {
+    Items(Vec<ItemDrop>),
+    Xp(u32),
+}
+/// What mobs dropped since the last look, by entity. Like `CHANGES`, copies kill while the state is locked.
+pub static LOOT: Mutex<Vec<(u32, Loot)>> = Mutex::new(Vec::new());
+pub fn dropped(entity: u32, loot: impl FnOnce() -> Loot) {
+    if LISTEN.load(Relaxed) && let Ok(mut all) = LOOT.lock() { all.push((entity, loot())) }
+}
+/// The player was killed while the copies acted; the death is dealt with when they are done.
+pub static FELL: AtomicBool = AtomicBool::new(false);
 
 pub fn changed(change: impl FnOnce() -> Option<Change>) {
     if LISTEN.load(Relaxed) && !QUIET.load(Relaxed)
@@ -180,14 +196,35 @@ const FIGHTERS: [&str; 3] = [WITHER, "minecraft:warden", "minecraft:elder_guardi
 /// Every other tick is as often as a client is sent a mob's place anyway.
 const EVERY: u32 = 2;
 
+/// Hurts that a mob on its path is spared unless they are part of it: where it stands is not of its choosing.
+const SPARED: [&str; 8] = ["fall", "in_wall", "cramming", "drown", "on_fire", "freeze", "dry_out", "fly_into_wall"];
+/// How long a creeper hisses.
+const FUSE: u32 = 30;
+
+/// What a blow does to a mob.
+#[derive(Debug, PartialEq)]
+pub enum Blow {
+    /// It is on its own, so whatever happens happens.
+    Real,
+    /// On its path, which this is part of: it shows and does no more.
+    Shown,
+    Spared,
+    /// Something new, which takes it off its path.
+    New,
+}
+
 struct Live {
     entity: EntityRef,
     dim: u8,
     track: u16,
-    /// Past the end of what is known: on its own, and recorded.
+    /// Past the end of what is known, or taken off it by the player: on its own, and recorded.
     new: bool,
-    /// The player hit it or used it: it has its own mind for the rest of this run.
+    /// A boss that outlived its killer's copy: on its own, and not recorded.
     free: bool,
+    /// Its mind is to be given back.
+    wake: bool,
+    /// Its fuse was lit.
+    lit: bool,
     step: usize,
 }
 
@@ -199,6 +236,8 @@ pub struct Mobs {
     held: HashSet<u32>,
     /// Those that are gone for this run.
     dead: HashSet<u16>,
+    /// The tracks of those that died while they were recorded, whose things may fall a moment later.
+    gone: HashMap<u32, u16>,
     /// Boats and carts made in this run.
     pub vehicles: HashSet<u32>,
     /// Tracks this run added to, to save with it.
@@ -206,20 +245,60 @@ pub struct Mobs {
     /// When the player or a copy last hurt each.
     hurt: HashMap<u16, u32>,
     /// How the tracks were when the run began, for a run that is thrown away.
-    before: Vec<(usize, u32, Fate)>,
+    before: Vec<Mark>,
+    /// The player, whose kills the copies' are.
+    pub killer: Option<EntityRef>,
     grown_before: HashSet<u16>,
 }
 
-fn fighter(kind: &str) -> bool {
+/// Where a track stood when a run began.
+struct Mark {
+    steps: usize,
+    deeds: usize,
+    hurts: usize,
+    end: u32,
+    by: u32,
+    fate: Fate,
+    loot: bool,
+}
+
+pub fn fighter(kind: &str) -> bool {
     FIGHTERS.contains(&kind)
 }
 fn pause(host: &mut dyn ServerHost, e: EntityRef, on: bool) {
     if let Some(m) = host.mob(e) { let _ = m.set_ai_paused(host, on); }
 }
 
+fn judge(k: &Track, kind: &str, mine: bool, replayed: bool, t: u32) -> Blow {
+    if mine {
+        Blow::New
+    } else if replayed || k.hurts.iter().any(|h| h.abs_diff(t) < 20) {
+        Blow::Shown
+    } else if SPARED.contains(&kind.trim_start_matches("minecraft:")) {
+        Blow::Spared
+    } else {
+        Blow::New
+    }
+}
+
+/// Kills a mob the way its track ends. What it drops is in the track, if it is known.
+fn finish(host: &mut dyn ServerHost, e: EntityRef, k: &Track, killer: Option<EntityRef>) {
+    let slain = k.fate == Fate::Slain;
+    if k.loot && let Ok(mut known) = LOOT_KNOWN.lock() { known.push(e.id()) }
+    e.set_invulnerable_time(host, 0);
+    let how = if slain { "minecraft:player_attack" } else { "minecraft:generic_kill" };
+    e.hurt(host, how, 100_000.0, None, if slain { killer } else { None });
+}
+fn light(host: &mut dyn ServerHost, e: EntityRef, on: bool) {
+    // A fuse that never burns down by itself: the blast is in the track.
+    let fuse = if on { i16::MAX } else { FUSE as i16 };
+    let _ = e.merge_nbt(host, [("ignited".into(), Tag::Byte(i8::from(on))), ("Fuse".into(), Tag::Short(fuse))].into_iter().collect());
+    pause(host, e, on);
+}
+
 impl Mobs {
     pub fn learn(&mut self, s: &Session) {
-        self.known = s.tracks.iter().enumerate().map(|(i, t)| (t.uuid, i as u16)).collect();
+        self.known = s.tracks.iter().enumerate().filter(|(_, t)| !t.void).map(|(i, t)| (t.uuid, i as u16)).collect();
     }
     pub fn knows(&self, uuid: u128) -> bool {
         self.known.contains_key(&uuid)
@@ -229,19 +308,26 @@ impl Mobs {
         self.held.clear();
         self.dead.clear();
         self.hurt.clear();
+        self.gone.clear();
+        if let Ok(mut known) = LOOT_KNOWN.lock() { known.clear() }
     }
     /// A run begins: remembers where every track stands.
     pub fn mark(&mut self, s: &Session) {
-        self.before = s.tracks.iter().map(|t| (t.steps.len(), t.end, t.fate)).collect();
+        self.before = s.tracks.iter().map(|t| Mark {
+            steps: t.steps.len(), deeds: t.deeds.len(), hurts: t.hurts.len(), end: t.end, by: t.by, fate: t.fate, loot: t.loot,
+        }).collect();
         self.grown_before = self.grown.clone();
     }
     /// The run is thrown away, and what it saw of the mobs with it.
     pub fn forget_run(&mut self, s: &mut Session) {
         s.tracks.truncate(self.before.len());
-        for (t, (steps, end, fate)) in s.tracks.iter_mut().zip(&self.before) {
-            t.steps.truncate(*steps);
-            t.end = *end;
-            t.fate = *fate;
+        for (t, m) in s.tracks.iter_mut().zip(&self.before) {
+            // Deleting a copy has already changed the end of what it killed.
+            if t.steps.len() == m.steps && t.end == m.end { continue }
+            t.steps.truncate(m.steps);
+            t.deeds.truncate(m.deeds);
+            t.hurts.truncate(m.hurts);
+            (t.end, t.by, t.fate, t.loot) = (m.end, m.by, m.fate, m.loot);
         }
         self.grown = self.grown_before.clone();
         self.learn(s);
@@ -255,17 +341,60 @@ impl Mobs {
     pub fn track_of(&self, id: u32) -> Option<u16> {
         self.live.iter().find(|l| l.entity.id() == id).map(|l| l.track)
     }
-    pub fn entity_of(&self, track: u16, dim: u8) -> Option<EntityRef> {
-        self.live.iter().find(|l| l.track == track && l.dim == dim).map(|l| l.entity)
+    /// The path in force of the mob `track` belongs to.
+    pub fn newest(&self, s: &Session, track: u16) -> u16 {
+        s.tracks.get(usize::from(track)).and_then(|t| self.known.get(&t.uuid)).copied().unwrap_or(track)
     }
-    /// The player got involved with a mob, so it stops following its path.
-    pub fn let_go(&mut self, host: &mut dyn ServerHost, s: &Session, id: u32) {
-        if let Some(l) = self.live.iter_mut().find(|l| l.entity.id() == id && !l.new && !l.free)
-            && !s.tracks.get(usize::from(l.track)).is_some_and(|t| fighter(s.text(t.kind)))
+    /// The entity of a track, and whether it is on a path that must not be cut short.
+    pub fn entity_of(&self, s: &Session, track: u16, dim: u8) -> Option<(EntityRef, bool)> {
+        let track = self.newest(s, track);
+        let l = self.live.iter().find(|l| l.track == track && l.dim == dim)?;
+        let k = s.tracks.get(usize::from(track))?;
+        Some((l.entity, !l.new && !l.free && k.exact && !fighter(s.text(k.kind))))
+    }
+    /// The player got involved with a mob, so it leaves its path. What it does from here on is recorded, and is its
+    /// path in every later run.
+    pub fn divert(&mut self, s: &mut Session, id: u32, t: u32) {
+        let Some(l) = self.live.iter_mut().find(|l| l.entity.id() == id && !l.new && !l.free) else { return };
+        let Some(k) = s.tracks.get(usize::from(l.track)) else { return };
+        if fighter(s.text(k.kind)) || s.tracks.len() >= usize::from(NO_TRACK) { return }
+        let fork = k.fork(t, s.next_number);
+        let track = s.tracks.len() as u16;
+        self.known.insert(fork.uuid, track);
+        s.tracks.push(fork);
+        self.grown.insert(track);
+        self.held.remove(&id);
+        (l.track, l.new, l.wake) = (track, true, true);
+    }
+    /// The track being recorded of the mob with this id, if one is; a boss' deeds are the run's.
+    pub fn author(&self, s: &Session, id: u32) -> Option<u16> {
+        let track = self.live.iter().find(|l| l.entity.id() == id && l.new).map(|l| l.track).or_else(|| self.gone.get(&id).copied())?;
+        s.tracks.get(usize::from(track)).filter(|k| !fighter(s.text(k.kind))).map(|_| track)
+    }
+    pub fn author_by_uuid(&self, s: &Session, uuid: u128) -> Option<u16> {
+        let track = *self.known.get(&uuid)?;
+        let l = self.live.iter().find(|l| l.track == track)?;
+        self.author(s, l.entity.id())
+    }
+    pub fn deed(&mut self, s: &mut Session, track: u16, t: u32, e: Event) {
+        if let Some(k) = s.tracks.get_mut(usize::from(track)) {
+            k.deeds.push((t, e));
+            self.grown.insert(track);
+        }
+    }
+    /// What a blow means for a mob, before it lands. `kind` is the damage type.
+    pub fn blow(&self, s: &Session, id: u32, kind: &str, mine: bool, replayed: bool, t: u32) -> Blow {
+        let Some(l) = self.live.iter().find(|l| l.entity.id() == id && !l.new && !l.free) else { return Blow::Real };
+        let Some(k) = s.tracks.get(usize::from(l.track)).filter(|k| !fighter(s.text(k.kind))) else { return Blow::Real };
+        judge(k, kind, mine, replayed, t)
+    }
+    /// The world hurt a mob that is being recorded.
+    pub fn hurt_by_world(&mut self, s: &mut Session, id: u32, t: u32) {
+        if let Some(track) = self.author(s, id)
+            && let Some(k) = s.tracks.get_mut(usize::from(track))
+            && k.hurts.last().is_none_or(|l| l + 5 < t)
         {
-            l.free = true;
-            self.held.remove(&l.entity.id());
-            pause(host, l.entity, false);
+            k.hurts.push(t);
         }
     }
     pub fn let_all_go(&mut self, host: &mut dyn ServerHost) {
@@ -304,7 +433,9 @@ impl Mobs {
 
     fn follow(&mut self, host: &mut dyn ServerHost, level: LevelRef, dim: u8, s: &mut Session, t: u32) {
         let (dead, grown, hurt) = (&mut self.dead, &mut self.grown, &self.hurt);
-        let held = &mut self.held;
+        let bosses = FIGHTERS.map(|f| s.find(f));
+        let gone_tracks = &mut self.gone;
+        let (held, killer, run) = (&mut self.held, self.killer, s.next_number);
         self.live.retain_mut(|l| {
             if l.dim != dim { return true }
             let Some(k) = s.tracks.get_mut(usize::from(l.track)) else { return false };
@@ -317,20 +448,40 @@ impl Mobs {
                     if gone.is_none() && !here { return false }
                     dead.insert(l.track);
                     if l.new {
+                        gone_tracks.insert(l.entity.id(), l.track);
                         k.end = t;
                         let slain = hurt.get(&l.track).is_some_and(|h| t.saturating_sub(*h) < 10);
-                        k.fate = if slain { Fate::Slain } else if gone.is_some() { Fate::Died } else { Fate::Left };
+                        k.by = run;
+                        k.fate = if k.blast().is_some_and(|b| b + 2 >= t) { Fate::Left } else if slain { Fate::Slain } else if gone.is_some() { Fate::Died } else { Fate::Left };
                         grown.insert(l.track);
                     }
                     return false;
                 }
             }
-            if l.free || (t % EVERY != 0) { return true }
+            if std::mem::take(&mut l.wake) {
+                if std::mem::take(&mut l.lit) { light(host, l.entity, false) }
+                pause(host, l.entity, false);
+            }
+            if l.free { return true }
+            let boss = bosses.contains(&Some(k.kind));
+            if !l.new && !boss && t >= k.end && k.fate != Fate::Open {
+                // It ends on the very tick it did, however well its killers aim.
+                if k.fate == Fate::Left { l.entity.discard(host); } else { finish(host, l.entity, k, killer) }
+                held.remove(&l.entity.id());
+                dead.insert(l.track);
+                return false;
+            }
+            if !l.new && !l.lit && k.blast().is_some_and(|b| b > t && b <= t + FUSE) {
+                l.lit = true;
+                light(host, l.entity, true);
+            }
+            if t % EVERY != 0 { return true }
             if !l.new && t > k.end {
                 match k.fate {
                     Fate::Open => {
                         // From here it may despawn like any other, or every run would leave more of them.
                         l.new = true;
+                        k.by = run;
                         held.remove(&l.entity.id());
                         pause(host, l.entity, false);
                     }
@@ -365,7 +516,10 @@ impl Mobs {
             } else {
                 let i = k.index(t);
                 // A mob that stands still costs nothing.
-                if i != l.step && let Some(p) = k.steps.get(i) {
+                // Shoved off its place, by the player or a copy's blow, it goes back.
+                if let Some(p) = k.steps.get(i)
+                    && (i != l.step || l.entity.position(host).is_some_and(|at| dist2(at, p.pos.map(f64::from)) > 0.01))
+                {
                     l.entity.teleport_to(host, p.pos.map(f64::from), Some([unpack_angle(p.yaw), unpack_angle(p.pitch)]));
                     l.entity.set_head_yaw(host, unpack_angle(p.head));
                     l.step = i;
@@ -380,6 +534,8 @@ impl Mobs {
         let here: HashSet<u16> = self.live.iter().map(|l| l.track).collect();
         for (i, k) in s.tracks.iter().enumerate() {
             let track = i as u16;
+            // A mob has one path in force; the others are what it did before someone interfered.
+            if k.void || self.known.get(&k.uuid) != Some(&track) { continue }
             if k.dim != dim || k.start > t || (t > k.end && k.fate != Fate::Open) || here.contains(&track) || self.dead.contains(&track) {
                 continue;
             }
@@ -403,7 +559,7 @@ impl Mobs {
             };
             if !fighter(kind) { pause(host, entity, true) }
             self.held.insert(entity.id());
-            self.live.push(Live { entity, dim, track, new: false, free: false, step });
+            self.live.push(Live { entity, dim, track, new: false, free: false, wake: false, lit: false, step });
         }
     }
 
@@ -421,7 +577,7 @@ impl Mobs {
             if kind == WITHER {
                 let taken: Vec<u16> = self.live.iter().map(|l| l.track).collect();
                 if let Some(track) = s.match_track(kind_i, dim, pos, t, &taken) {
-                    self.live.push(Live { entity: e, dim, track, new: false, free: false, step: usize::MAX });
+                    self.live.push(Live { entity: e, dim, track, new: false, free: false, wake: false, lit: false, step: usize::MAX });
                     continue;
                 }
             }
@@ -435,10 +591,10 @@ impl Mobs {
             let from = if t < start + 12 { start } else { t };
             let step = Step { t: from, pos: pos.map(|v| v as f32), yaw: pack_angle(yaw), head: pack_angle(yaw), pitch: pack_angle(pitch) };
             let track = s.tracks.len() as u16;
-            s.tracks.push(Track { kind: kind_i, uuid, dim, start: from, end: t, fate: Fate::Open, nbt: o.0, steps: vec![step] });
+            s.tracks.push(Track { kind: kind_i, uuid, dim, start: from, end: t, nbt: o.0, steps: vec![step], by: s.next_number, exact: true, ..Track::default() });
             self.known.insert(uuid, track);
             self.grown.insert(track);
-            self.live.push(Live { entity: e, dim, track, new: true, free: false, step: 0 });
+            self.live.push(Live { entity: e, dim, track, new: true, free: false, wake: false, lit: false, step: 0 });
         }
     }
 }
@@ -463,6 +619,15 @@ pub fn dim_at(host: &dyn Host, level: LevelRef) -> Option<u8> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_something_new_takes_a_mob_off_its_path() {
+        let k = Track { hurts: vec![100], ..Track::default() };
+        assert_eq!(judge(&k, "minecraft:player_attack", true, false, 105), Blow::New);
+        assert_eq!(judge(&k, "minecraft:lava", false, false, 110), Blow::Shown, "it burnt then the first time too");
+        assert_eq!(judge(&k, "minecraft:lava", false, false, 300), Blow::New, "someone put it there");
+        assert_eq!(judge(&k, "minecraft:in_wall", false, false, 300), Blow::Spared);
+        assert_eq!(judge(&k, "minecraft:arrow", false, true, 300), Blow::Shown);
+    }
     #[test]
 fn a_block_goes_back_to_what_it_was_first() {
         let at = |old| Change { dim: 0, pos: [3, 64, -5], old, data: None };

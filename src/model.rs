@@ -50,6 +50,9 @@ pub enum Event {
     Crystal { pos: [f64; 3] },
     /// Items picked up off the ground.
     Pick { dim: u8, pos: [f64; 3], item: u32 },
+    /// An explosion: its look, sound and what it does to the player. The blocks it broke are events of their own.
+    Blast { dim: u8, pos: [f64; 3], radius: f32 },
+    Xp { dim: u8, pos: [f64; 3], amount: u32 },
 }
 
 impl Event {
@@ -63,6 +66,8 @@ impl Event {
             Event::Item { dim, pos, .. }
             | Event::Hit { dim, pos, .. }
             | Event::Pick { dim, pos, .. }
+            | Event::Blast { dim, pos, .. }
+            | Event::Xp { dim, pos, .. }
             | Event::Shoot { dim, pos, .. } => Some((*dim, floor(pos))),
             Event::Crystal { pos } => Some((2, floor(pos))),
             _ => None,
@@ -166,12 +171,41 @@ pub struct Track {
     pub fate: Fate,
     pub nbt: Vec<u8>,
     pub steps: Vec<Step>,
+    /// What it did to the world, and what it dropped.
+    pub deeds: Vec<(u32, Event)>,
+    /// When the world hurt it, by fire or a fall.
+    pub hurts: Vec<u32>,
+    /// The run whose player changed the mob's path here, when this is not how it went at first. The newest of
+    /// a mob's tracks is the one it follows.
+    pub branch: u32,
+    /// The run that saw it last.
+    pub by: u32,
+    /// Its death is in full: nothing it dropped is left to chance.
+    pub loot: bool,
+    /// Everything that hurt it is known, so it lives exactly as long as it did.
+    pub exact: bool,
+    /// The run that made it was deleted.
+    pub void: bool,
 }
 
 impl Track {
     /// The step in force at `t`; the first before it.
     pub fn index(&self, t: u32) -> usize {
         self.steps.partition_point(|s| s.t <= t).saturating_sub(1)
+    }
+    /// The same mob, from tick `t` on its own way, in run `run`.
+    pub fn fork(&self, t: u32, run: u32) -> Self {
+        let mut k = self.clone();
+        // This tick's step is its own to take.
+        k.steps.truncate(self.steps.partition_point(|s| s.t < t).max(1));
+        k.deeds.retain(|(at, _)| *at <= t);
+        k.hurts.retain(|at| *at <= t);
+        (k.end, k.fate, k.branch, k.by, k.loot, k.exact) = (t, Fate::Open, run, run, false, true);
+        k
+    }
+    /// When it blew up.
+    pub fn blast(&self) -> Option<u32> {
+        self.deeds.iter().rev().find(|(_, e)| matches!(e, Event::Blast { .. })).map(|(t, _)| *t)
     }
     /// Adds a step, unless the mob hardly moved.
     pub fn push(&mut self, step: Step) {
@@ -219,6 +253,9 @@ impl Session {
         self.index.insert(text.to_owned(), i);
         i
     }
+    pub fn find(&self, text: &str) -> Option<u32> {
+        self.index.get(text).copied()
+    }
     pub fn text(&self, i: u32) -> &str {
         self.text.get(i as usize).map_or("", String::as_str)
     }
@@ -226,7 +263,22 @@ impl Session {
     pub fn remove(&mut self, number: u32) -> bool {
         let before = self.echoes.len();
         self.echoes.retain(|e| e.number != number);
-        self.echoes.len() < before
+        if self.echoes.len() == before { return false }
+        self.unmake(number);
+        true
+    }
+    /// Without run `number`, the mobs its player got involved with go the way they went before it.
+    fn unmake(&mut self, number: u32) {
+        for k in &mut self.tracks {
+            if k.branch == number && number != 0 {
+                k.void = true;
+            } else if k.by == number && k.fate == Fate::Slain {
+                k.fate = Fate::Open;
+                let end = k.end;
+                k.deeds.retain(|(t, e)| t + 3 < end || !matches!(e, Event::Item { .. } | Event::Xp { .. }));
+                k.loot = false;
+            }
+        }
     }
     pub fn check(&self, name: &str) -> Option<&Checkpoint> {
         self.checks.iter().find(|c| c.name == name)
@@ -331,6 +383,8 @@ fn put_event(o: &mut Out, e: &Event) {
         }
         Event::Crystal { pos } => { o.u8(8); o.f64s(*pos); }
         Event::Pick { dim, pos, item } => { o.u8(9); o.u8(*dim); o.f64s(*pos); o.u32(*item); }
+        Event::Blast { dim, pos, radius } => { o.u8(10); o.u8(*dim); o.f64s(*pos); o.f32(*radius); }
+        Event::Xp { dim, pos, amount } => { o.u8(11); o.u8(*dim); o.f64s(*pos); o.u32(*amount); }
     }
 }
 fn take_event(i: &mut In) -> Option<Event> {
@@ -345,6 +399,8 @@ fn take_event(i: &mut In) -> Option<Event> {
         7 => Event::Shoot { dim: i.u8()?, kind: i.u32()?, pos: i.f64s()?, vel: i.f64s()?, nbt: i.bytes()?.to_vec() },
         8 => Event::Crystal { pos: i.f64s()? },
         9 => Event::Pick { dim: i.u8()?, pos: i.f64s()?, item: i.u32()? },
+        10 => Event::Blast { dim: i.u8()?, pos: i.f64s()?, radius: i.f32()? },
+        11 => Event::Xp { dim: i.u8()?, pos: i.f64s()?, amount: i.u32()? },
         _ => return None,
     })
 }
@@ -388,6 +444,13 @@ fn body(r: &Record) -> (u8, Out) {
             o.u16(*i); o.u32(t.kind); o.u64((t.uuid >> 64) as u64); o.u64(t.uuid as u64); o.u8(t.dim);
             o.u32(t.start); o.u32(t.end); o.u8(t.fate as u8); o.bytes(&t.nbt); o.u32(t.steps.len() as u32);
             for s in &t.steps { o.u32(s.t); o.f32s(s.pos); o.i16(s.yaw); o.i16(s.head); o.i16(s.pitch); }
+            // From here on since 0.3.0.
+            o.u32(t.branch); o.u32(t.by);
+            o.u8(u8::from(t.loot) | u8::from(t.exact) << 1 | u8::from(t.void) << 2);
+            o.u32(t.hurts.len() as u32);
+            for t in &t.hurts { o.u32(*t); }
+            o.u32(t.deeds.len() as u32);
+            for (t, e) in &t.deeds { o.u32(*t); put_event(&mut o, e); }
             4
         }
         Record::Undo => 5,
@@ -435,15 +498,22 @@ impl Session {
                     end: i.u32()?,
                     fate: match i.u8()? { 1 => Fate::Died, 2 => Fate::Left, 3 => Fate::Slain, _ => Fate::Open },
                     nbt: i.bytes()?.to_vec(),
-                    steps: Vec::new(),
+                    ..Track::default()
                 };
                 for _ in 0..i.u32()? {
                     t.steps.push(Step { t: i.u32()?, pos: i.f32s()?, yaw: i.i16()?, head: i.i16()?, pitch: i.i16()? });
                 }
+                if let Some(branch) = i.u32() {
+                    (t.branch, t.by) = (branch, i.u32()?);
+                    let bits = i.u8()?;
+                    (t.loot, t.exact, t.void) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+                    for _ in 0..i.u32()? { t.hurts.push(i.u32()?); }
+                    for _ in 0..i.u32()? { t.deeds.push((i.u32()?, take_event(i)?)); }
+                }
                 if at >= self.tracks.len() { self.tracks.resize(at + 1, Track::default()) }
                 self.tracks[at] = t;
             }
-            5 => { self.echoes.pop(); }
+            5 => if let Some(e) = self.echoes.pop() { self.unmake(e.number) },
             6 => self.current = i.str()?,
             7 => { let n = i.u32()?; self.remove(n); }
             _ => {}
@@ -570,13 +640,15 @@ mod tests {
             Event::Shoot { dim: 0, kind: stone, pos: [1.0; 3], vel: [2.0; 3], nbt: vec![1, 2, 3] },
             Event::Crystal { pos: [9.0; 3] },
             Event::Pick { dim: 1, pos: [4.5; 3], item: stone },
+            Event::Blast { dim: 0, pos: [2.5; 3], radius: 3.0 },
+            Event::Xp { dim: 0, pos: [2.5; 3], amount: 5 },
         ].into_iter().enumerate() {
             e.events.push((101 + t as u32 / 3, ev));
         }
         s.echoes.push(e);
         s.next_number = 8;
         s.set_check(Checkpoint { name: "fort".into(), tick: 100, slots: vec![(0, stone), (40, stone)], effects: vec![Effect { id: stone, duration: 9, amplifier: 1 }], health: 13.5, ender: vec![(3, stone)], mode: 1, ..Checkpoint::default() });
-        s.tracks.push(Track { kind: stone, uuid: 7 << 70 | 5, dim: 1, start: 50, end: 60, fate: Fate::Died, nbt: vec![1, 2], steps: vec![step(50, 1.0)] });
+        s.tracks.push(Track { kind: stone, uuid: 7 << 70 | 5, dim: 1, start: 50, end: 60, fate: Fate::Died, nbt: vec![1, 2], steps: vec![step(50, 1.0)], deeds: vec![(60, Event::Blast { dim: 1, pos: [1.0; 3], radius: 6.0 })], hurts: vec![55], by: 7, loot: true, ..Track::default() });
         s.current = "fort".into();
         s
     }
@@ -618,6 +690,28 @@ mod tests {
         let back = Session::load(&p).unwrap();
         assert!(back.echoes.is_empty());
         assert_eq!(back.next_number, 8);
+        std::fs::remove_file(p).unwrap();
+    }
+    #[test]
+    fn a_struck_mob_takes_a_new_path_that_goes_with_its_run() {
+        let p = file("fork");
+        let mut s = sample();
+        write(&mut s, &p);
+        let mut k = s.tracks[0].clone();
+        k.steps.extend([step(54, 2.0), step(58, 3.0)]);
+        let mut f = k.fork(54, 9);
+        assert_eq!((f.steps.len(), f.end, f.fate, f.blast()), (1, 54, Fate::Open, None), "what came after is open again");
+        assert!(f.hurts.is_empty() && f.exact && !f.loot);
+        assert_eq!(k.blast(), Some(60), "the first path is kept");
+        f.fate = Fate::Slain;
+        k.by = 9;
+        k.fate = Fate::Slain;
+        k.deeds = vec![(20, Event::Xp { dim: 1, pos: [0.0; 3], amount: 1 }), (59, Event::Xp { dim: 1, pos: [0.0; 3], amount: 5 })];
+        let run = Echo { number: 9, ..Echo::default() };
+        s.append(&p, &[Record::Track(0, &k), Record::Track(1, &f), Record::Echo(&run), Record::Undo]).unwrap();
+        let back = Session::load(&p).unwrap();
+        assert!(back.tracks[1].void && !back.tracks[0].void);
+        assert_eq!((back.tracks[0].fate, back.tracks[0].deeds.len()), (Fate::Open, 1), "who it killed lives on");
         std::fs::remove_file(p).unwrap();
     }
     #[test]

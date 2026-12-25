@@ -29,13 +29,18 @@ impl Echoes {
     }
     /// For the hooks that record. The lock is held only while a copy is acting, on this same thread, so
     /// failing to take it means the moment is a copy's doing and must not be recorded again.
+    fn watching(&self) -> Option<MutexGuard<'_, game::State>> {
+        self.held().filter(|s| s.watching())
+    }
     fn recording(&self) -> Option<MutexGuard<'_, game::State>> {
-        let s = match self.state.try_lock() {
-            Ok(s) => s,
-            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return None,
-        };
-        s.playing().then_some(s)
+        self.held().filter(|s| s.playing())
+    }
+    fn held(&self) -> Option<MutexGuard<'_, game::State>> {
+        match self.state.try_lock() {
+            Ok(s) => Some(s),
+            Err(std::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
     }
 }
 
@@ -114,18 +119,21 @@ impl Hooks for Echoes {
             data: event.old_block_entity.clone(),
         }));
         let mine = match event.cause {
-            BlockChangeCause::Player { uuid } => Some(*uuid),
+            BlockChangeCause::Player { uuid } => Some((true, *uuid)),
             // A falling block and a wither do it again by themselves.
-            BlockChangeCause::Entity { kind, .. } if kind != "minecraft:falling_block" && kind != world::WITHER => None,
+            BlockChangeCause::Entity { kind, uuid } if kind != "minecraft:falling_block" && kind != world::WITHER => Some((false, *uuid)),
             BlockChangeCause::Explosion { kind, .. } if !kind.as_deref().is_some_and(|k| k.contains("wither") || k.contains("crystal")) => None,
             _ => return,
         };
-        let Some(mut s) = self.recording() else { return };
+        // A player's doing starts the clock; the world's counts while it runs.
+        let s = if matches!(mine, Some((true, _))) { self.recording() } else { self.watching() };
+        let Some(mut s) = s else { return };
         let Some(state) = level.state_string(event.new) else { return };
         match mine {
-            Some(uuid) if s.is_owner(uuid) => s.record_block(event.dimension, pos, &state),
-            Some(_) => {}
-            None => s.record_ruin(event.dimension, pos, &state),
+            Some((true, uuid)) if s.is_owner(uuid) => s.record_block(event.dimension, pos, &state),
+            Some((true, _)) => {}
+            Some((false, uuid)) => s.record_ruin(event.dimension, pos, &state, Some(uuid)),
+            None => s.record_ruin(event.dimension, pos, &state, None),
         }
     }
 
@@ -140,10 +148,10 @@ impl Hooks for Echoes {
     }
 
     fn entity_interact(&self, host: HostSide<'_>, event: &mut EntityInteractEvent<'_>) -> Option<InteractionResult> {
-        if let HostSide::Server(host) = host
+        if let HostSide::Server(_) = host
             && let Some(mut s) = self.recording()
         {
-            s.touched(host, event.entity as u32);
+            s.touched(event.entity as u32);
         }
         None
     }
@@ -155,7 +163,11 @@ impl Hooks for Echoes {
             && let Some(mut s) = self.recording()
             && s.is_owner(uuid)
         {
-            s.record_drops(event.dimension, event.drops);
+            s.record_drops(event.dimension, event.drops, None);
+        } else if event.breaker.is_none() && event.breaker_entity.is_none()
+            && let Some(mut s) = self.watching()
+        {
+            s.record_debris(event.dimension, [event.pos.x, event.pos.y, event.pos.z], event.drops);
         }
         Flow::Continue
     }
@@ -190,6 +202,41 @@ impl Hooks for Echoes {
     fn living_damage_post(&self, _: &mut dyn LevelRandomHost, event: &mut LivingDamagePostEvent<'_>) {
         if let Some(mut s) = self.recording() {
             s.record_hit(event.entity, event.kind, event.source.causing, event.container.health_damage());
+        }
+    }
+
+    fn living_incoming_damage(&self, _: &mut dyn LevelRandomHost, event: &mut LivingIncomingDamageEvent<'_>) -> Flow {
+        let ok = self.held().is_none_or(|mut s| s.blow(event.entity as u32, event.source, event.container));
+        if ok { Flow::Continue } else { Flow::Cancel }
+    }
+
+    #[listener(priority = -2147483648)]
+    fn living_drops(&self, _: &mut dyn ServerHost, event: &mut LivingDropsEvent<'_>) -> Flow {
+        if event.player.is_some() { return Flow::Continue }
+        if world::loot_known(event.entity) { return Flow::Cancel }
+        world::dropped(event.entity, || world::Loot::Items(event.drops.clone()));
+        Flow::Continue
+    }
+
+    #[listener(priority = -2147483648)]
+    fn living_experience_drop(&self, _: &mut dyn ServerHost, event: &mut LivingExperienceDropEvent<'_>) -> Flow {
+        if event.kind == "minecraft:player" { return Flow::Continue }
+        if world::loot_known(event.entity) { return Flow::Cancel }
+        if event.amount > 0 { world::dropped(event.entity, || world::Loot::Xp(event.amount as u32)) }
+        Flow::Continue
+    }
+
+    fn explosion_start(&self, host: &mut dyn ServerHost, event: &mut ExplosionStartEvent<'_>) -> Flow {
+        let again = self.watching().is_some_and(|mut s| s.exploding(host, event.explosion));
+        if again { Flow::Cancel } else { Flow::Continue }
+    }
+
+    #[listener(priority = -2147483648)]
+    fn explosion_detonate(&self, host: &mut dyn ServerHost, event: &mut ExplosionDetonateEvent<'_>) {
+        match self.held() {
+            Some(mut s) => s.blast_takes(event.blocks),
+            // A recorded blast: what it did to the mobs is in their tracks.
+            None => event.entities.retain(|e| host.mob(*e).is_none()),
         }
     }
 
@@ -245,13 +292,16 @@ impl Hooks for Echoes {
 
     /// Dying ends the run instead of the player: no death screen, straight into the next loop.
     fn living_death(&self, host: &mut dyn ServerHost, event: &mut LivingDeathEvent<'_>) -> Flow {
-        if event.kind == "minecraft:player"
-            && let Ok(mut s) = self.state.try_lock()
-            && s.player_died(host, event.entity)
-        {
-            return Flow::Cancel;
+        if event.kind != "minecraft:player" { return Flow::Continue }
+        match self.held() {
+            Some(mut s) => if s.player_died(host, event.entity) { Flow::Cancel } else { Flow::Continue },
+            None => {
+                // By a recorded blast, while the copies act.
+                if let Some(p) = host.entity(event.entity).and_then(|e| host.living(e)) { p.set_health(host, 20.0); }
+                world::FELL.store(true, Ordering::Relaxed);
+                Flow::Cancel
+            }
         }
-        Flow::Continue
     }
 
     fn player_logged_in(&self, host: &mut dyn ServerHost, event: &mut PlayerLoggedInEvent<'_>) {

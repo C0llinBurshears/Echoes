@@ -25,8 +25,12 @@ ender chests, damage dealt, arrows and thrown items, end crystals. A copy of a r
 carried where you died (not with the `keep_inventory` rule on).
 
 **Mobs** are recorded the first time they are met and take the same path in every later run. They don't attack
-while they do, though shots they fired are replayed. Hit one or use it and it gets its own mind back until the run
-ends. Wardens, withers and elder guardians always fight. New mobs only spawn where and when no earlier run has been.
+while they do, though shots they fired are replayed. Hit one or use it and it leaves that path, and what it does
+from then on is its path in every later run: who it chased, where it blew up, what it broke and what dropped.
+Deleting that copy gives the mob its earlier path back. Wardens, withers and elder guardians always fight. New mobs
+only spawn where and when no earlier run has been.
+
+**Explosions** are replayed with their flash, their crater and the blocks they dropped, and hurt you if you stand there.
 
 **Not replayed:** villager trades, taming and riding, boats and minecarts. The ender dragon and its crystals don't
 come back between runs.

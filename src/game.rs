@@ -108,7 +108,17 @@ pub struct State {
     menu: Option<(MenuRef, Vec<Slot>)>,
     pockets: Vec<ItemStack>,
     tossed: Vec<ItemStack>,
-    drops: Vec<(u32, u8, ItemDrop)>,
+    /// When, where, the track of the mob behind it if there is one, what.
+    drops: Vec<(u32, u8, Option<u16>, ItemDrop)>,
+    /// The blast going off: its tick, the track of the mob that did it, and the blocks it takes.
+    blast: Option<(u32, Option<u16>, HashSet<[i32; 3]>)>,
+    /// Every blast the recordings hold.
+    blasts: Vec<(u32, u8, [f64; 3])>,
+    /// What the mobs did to the world, in order: when, which track and which of its deeds.
+    deeds: Vec<(u32, u16, usize)>,
+    next_deed: usize,
+    /// Shots made again by copies and for mobs.
+    replayed: HashSet<u32>,
     anchor: [f64; 3],
     /// Items copies are still bending down for: until when, where, what.
     picks: Vec<(u32, u8, [f64; 3], ItemStack)>,
@@ -194,6 +204,11 @@ impl State {
     pub fn is_owner(&self, uuid: u128) -> bool {
         self.owner.is_some_and(|p| p.uuid() == uuid)
     }
+    /// Whether the run's clock runs. Unlike `playing`, the rest of the tick the player dies in counts: the creeper
+    /// that killed them has yet to break its blocks.
+    pub fn watching(&self) -> bool {
+        self.phase == (Phase::Play { moving: true })
+    }
     fn go(&mut self, phase: Phase) {
         self.phase = phase;
         self.waited = 0;
@@ -228,15 +243,108 @@ impl State {
     }
 
     /// What mobs and blasts did to the world: a replayed mob doesn't do it again itself.
-    pub fn record_ruin(&mut self, dim: impl std::fmt::Debug + PartialEq + Copy, pos: [i32; 3], state: &str) {
-        if self.phase == (Phase::Play { moving: true }) { self.record_block(dim, pos, state) }
+    /// `mob` is the one that did it, none for a blast.
+    pub fn record_ruin(&mut self, dim: impl std::fmt::Debug + PartialEq + Copy, pos: [i32; 3], state: &str, mob: Option<u128>) {
+        let Some(dim) = dim_of(dim) else { return };
+        let by = match (mob, &self.session) {
+            (Some(uuid), Some(s)) => self.mobs.author_by_uuid(s, uuid),
+            _ => self.blast.as_ref().filter(|b| b.0 == self.t).and_then(|b| b.1),
+        };
+        let state = self.text(state);
+        self.record_deed(by, Event::Block { dim, pos, state });
+    }
+    /// Writes down what a mob did: with the mob, so that it doesn't happen in a run where the mob went another way.
+    fn record_deed(&mut self, by: Option<u16>, event: Event) {
+        let t = self.t.max(self.run.start);
+        match (by, &mut self.session) {
+            (Some(track), Some(s)) => self.mobs.deed(s, track, t, event),
+            _ => self.record_event(event),
+        }
+    }
+
+    /// An explosion is about to happen; true when it must not, since a recording holds it.
+    pub fn exploding(&mut self, host: &mut dyn ServerHost, e: &ExplosionStart) -> bool {
+        self.blast = None;
+        let kind = e.source.and_then(|id| host.entity(id)).and_then(|s| s.kind(host)).map(|k| k.id(host)).unwrap_or_default();
+        // These go off again by themselves.
+        if ["wither", "crystal", "wind_charge"].iter().any(|k| kind.contains(k)) || e.interaction == BlockInteraction::TriggerBlock { return false }
+        let Some(dim) = dim_index(e.dimension) else { return false };
+        if e.source.is_some_and(|id| self.replayed.contains(&id))
+            || self.blasts.iter().any(|(t, d, p)| *d == dim && t.abs_diff(self.t) <= 10 && dist2(*p, e.center) < 9.0)
+        {
+            return true;
+        }
+        let by = e.source.zip(self.session.as_ref()).and_then(|(id, s)| self.mobs.author(s, id));
+        self.record_deed(by, Event::Blast { dim, pos: e.center, radius: e.radius });
+        self.blast = Some((self.t, by, HashSet::new()));
+        false
+    }
+    pub fn blast_takes(&mut self, blocks: &[[i32; 3]]) {
+        if let Some(b) = &mut self.blast { b.2.extend(blocks) }
+    }
+    /// The drops of a block nobody broke, if the blast did.
+    pub fn record_debris(&mut self, dim: impl std::fmt::Debug + PartialEq + Copy, pos: [i32; 3], drops: &[ItemDrop]) {
+        if let Some((t, by, cells)) = &self.blast
+            && *t == self.t && cells.contains(&pos)
+        {
+            let by = *by;
+            self.record_drops(dim, drops, by);
+        }
+    }
+    /// What dead mobs dropped goes with their tracks.
+    fn record_loot(&mut self, host: &mut dyn ServerHost) {
+        let all = LOOT.lock().map(|mut l| std::mem::take(&mut *l)).unwrap_or_default();
+        if !self.watching() { return }
+        for (id, loot) in all {
+            let Some(s) = &mut self.session else { return };
+            let Some(track) = self.mobs.author(s, id) else { continue };
+            let Some(k) = s.tracks.get_mut(usize::from(track)) else { continue };
+            let (t, dim) = (self.t, k.dim);
+            match loot {
+                Loot::Items(drops) => {
+                    k.loot = true;
+                    self.drops.extend(drops.into_iter().map(|d| (t, dim, Some(track), d)));
+                }
+                Loot::Xp(amount) => {
+                    let last = k.steps.last().map(|p| p.pos.map(f64::from)).unwrap_or_default();
+                    let pos = host.entity(id).and_then(|e| e.position(host)).unwrap_or(last);
+                    self.mobs.deed(s, track, t, Event::Xp { dim, pos, amount });
+                }
+            }
+        }
+    }
+    fn flush_drops(&mut self, host: &dyn Host) {
+        for (t, dim, by, d) in std::mem::take(&mut self.drops) {
+            let Some(item) = self.item(host, &d.stack) else { continue };
+            let e = Event::Item { dim, pos: d.position, vel: d.velocity, delay: d.pickup_delay, item };
+            match (by, &mut self.session) {
+                (Some(track), Some(s)) => self.mobs.deed(s, track, t, e),
+                _ => self.run.events.push((t, e)),
+            }
+        }
+    }
+
+    /// Something is about to hurt a mob. False when it must not, and the damage may be taken out of it.
+    pub fn blow(&mut self, id: u32, source: &HurtSource, damage: &mut DamageContainer) -> bool {
+        if !matches!(self.phase, Phase::Play { .. }) { return true }
+        let Some(s) = &mut self.session else { return true };
+        let mine = self.owner.is_some_and(|p| p.entity().id() as i32 == source.causing);
+        let t = self.t.max(self.run.start);
+        match self.mobs.blow(s, id, source.damage_type, mine, self.replayed.contains(&(source.direct as u32)), t) {
+            Blow::Real => {}
+            Blow::Shown => damage.set_new_damage(0.0),
+            Blow::Spared => return false,
+            Blow::New if mine || self.phase == (Phase::Play { moving: true }) => self.mobs.divert(s, id, t),
+            Blow::New => return false,
+        }
+        true
     }
 
     /// The hook that tells of drops has no item codec, so they wait for the player's own tick.
-    pub fn record_drops(&mut self, dim: impl std::fmt::Debug + PartialEq + Copy, drops: &[ItemDrop]) {
+    pub fn record_drops(&mut self, dim: impl std::fmt::Debug + PartialEq + Copy, drops: &[ItemDrop], by: Option<u16>) {
         let Some(dim) = dim_of(dim) else { return };
         let t = self.t.max(self.run.start);
-        self.drops.extend(drops.iter().map(|d| (t, dim, d.clone())));
+        self.drops.extend(drops.iter().map(|d| (t, dim, by, d.clone())));
     }
 
     pub fn record_toss(&mut self, host: &mut dyn ServerHost, item: ItemEntityRef) {
@@ -281,9 +389,13 @@ impl State {
 
     pub fn record_hit(&mut self, entity: i32, kind: &str, causing: i32, amount: f32) {
         let me = self.owner.map(|p| p.entity().id() as i32);
-        if me != Some(causing) || me == Some(entity) || amount <= 0.0 || kind == "minecraft:mannequin" {
+        if me == Some(entity) || amount <= 0.0 || kind == "minecraft:mannequin" { return }
+        let t = self.t.max(self.run.start);
+        if me != Some(causing) {
+            if let Some(s) = &mut self.session { self.mobs.hurt_by_world(s, entity as u32, t) }
             return;
         }
+        if let Some(track) = self.mobs.track_of(entity as u32) { self.mobs.struck(track, t) }
         // Where it stood is read on the player's tick: this hook has no entity reads.
         self.hits.push(Pending { entity: entity as u32, kind: kind.into(), amount, tick: self.t.max(self.run.start) });
     }
@@ -297,6 +409,10 @@ impl State {
         let (Some(pos), Some(vel)) = (e.position(host), e.velocity(host)) else { return };
         let Some(dim) = self.owner.and_then(|p| p.dimension(host)).and_then(|d| dim_index(&d.to_string())) else { return };
         let mut nbt = e.nbt(host).unwrap_or_default();
+        let by = match (nbt.get(&"Owner".into()), &self.session) {
+            (Some(Tag::IntArray(v)), Some(s)) if !mine => self.mobs.author_by_uuid(s, v.iter().fold(0u128, |a, n| a << 32 | u128::from(*n as u32))),
+            _ => None,
+        };
         // Nobody's: a copy's pearl must not move the player, and its arrow's damage is a hit of its own.
         for key in ["UUID", "Owner", "Pos", "Motion", "id", "LeftOwner", "HasBeenShot"] {
             nbt.remove(&key.into());
@@ -308,7 +424,7 @@ impl State {
         let mut o = Out::default();
         put_nbt(&mut o, &Tag::Compound(nbt));
         let kind = self.text(kind);
-        self.record_event(Event::Shoot { dim, kind, pos, vel, nbt: o.0 });
+        self.record_deed(by, Event::Shoot { dim, kind, pos, vel, nbt: o.0 });
     }
 
     /// Whether an entity may join: `from_disk` for one that comes with its chunk.
@@ -344,8 +460,9 @@ impl State {
         }
     }
     /// The player hit or used a mob.
-    pub fn touched(&mut self, host: &mut dyn ServerHost, id: u32) {
-        if let Some(s) = &self.session { self.mobs.let_go(host, s, id) }
+    pub fn touched(&mut self, id: u32) {
+        let t = self.t.max(self.run.start);
+        if let Some(s) = &mut self.session { self.mobs.divert(s, id, t) }
     }
     /// Remembers what a container held, before anyone changes it.
     pub fn note_box(&mut self, host: &dyn Host, level: LevelRef, dim: u8, pos: [i32; 3]) {
@@ -372,11 +489,7 @@ impl State {
             }
         }
         let late = !self.drops.is_empty() || !self.hits.is_empty();
-        for (t, dim, d) in std::mem::take(&mut self.drops) {
-            if let Some(item) = self.item(host, &d.stack) {
-                self.run.events.push((t, Event::Item { dim, pos: d.position, vel: d.velocity, delay: d.pickup_delay, item }));
-            }
-        }
+        self.flush_drops(host);
         self.record_hits(host, me, pos);
         // Hits and drops are written a moment late; the replay reads the list in order.
         if late { self.run.events.sort_by_key(|(t, _)| *t) }
@@ -405,8 +518,6 @@ impl State {
             });
             let Some(dim) = me.level(host).and_then(|l| l.dimension().id(host)).and_then(|d| dim_index(&d)) else { continue };
             let track = self.mobs.track_of(h.entity).unwrap_or(NO_TRACK);
-            self.mobs.struck(track, h.tick);
-            self.touched(host, h.entity);
             let kind = self.text(&h.kind);
             self.record_event(Event::Hit { dim, kind, pos: at, amount: h.amount, track });
             if let Some(last) = self.run.events.last_mut() { last.0 = h.tick }
@@ -595,10 +706,13 @@ impl State {
 
     /// Keeps the run just played as a copy.
     fn commit(&mut self, host: &mut dyn ServerHost) {
+        self.record_loot(host);
+        self.flush_drops(host);
         let mut run = std::mem::take(&mut self.run);
-        // Under a second is a slip, not a run.
-        if run.frames.len() < 20 { return }
+        run.events.sort_by_key(|(t, _)| *t);
         let Some(s) = &mut self.session else { return };
+        // Under a second is a slip, not a run.
+        if run.frames.len() < 20 { return self.mobs.forget_run(s) }
         run.number = s.next_number;
         s.next_number += 1;
         s.echoes.push(run);
@@ -628,7 +742,10 @@ impl State {
         self.drops.clear();
         self.tossed.clear();
         self.picks.clear();
+        self.replayed.clear();
+        self.blast = None;
         self.mobs.restart();
+        self.plan();
         self.sticky.clear();
         self.menu = None;
         self.gear = Default::default();
@@ -646,6 +763,28 @@ impl State {
             self.strip(host, p);
         }
         self.go(Phase::Reset { there: 0 });
+    }
+
+    /// Lists what the mobs will do to the world this time, and every blast.
+    fn plan(&mut self) {
+        (self.deeds, self.next_deed, self.blasts) = (Vec::new(), 0, Vec::new());
+        let Some(s) = &self.session else { return };
+        let mut blast = |t: u32, e: &Event| if let Event::Blast { dim, pos, .. } = e { self.blasts.push((t, *dim, *pos)) };
+        for (i, k) in s.tracks.iter().enumerate() {
+            if k.void || self.mobs.newest(s, i as u16) != i as u16 { continue }
+            for (n, (t, e)) in k.deeds.iter().enumerate() {
+                self.deeds.push((*t, i as u16, n));
+                blast(*t, e);
+            }
+        }
+        s.echoes.iter().flat_map(|e| &e.events).for_each(|(t, e)| blast(*t, e));
+        self.deeds.sort_by_key(|d| d.0);
+    }
+    /// The mobs' deeds up to tick `until` that are still to be done; not of those that go another way this time.
+    fn coming<'a>(&'a self, s: &'a Session, until: u32) -> impl Iterator<Item = &'a Event> {
+        self.deeds[self.next_deed.min(self.deeds.len())..].iter().take_while(move |d| d.0 <= until)
+            .filter(|d| self.mobs.newest(s, d.1) == d.1)
+            .filter_map(|d| s.tracks.get(usize::from(d.1))?.deeds.get(d.2)).map(|(_, e)| e)
     }
 
     fn fail(&mut self, host: &mut dyn ServerHost, why: &str) {
@@ -683,6 +822,12 @@ impl State {
         self.t += 1;
         let Some(s) = &self.session else { return };
         let mut ender = Vec::new();
+        // The mobs first: a blast comes before the player's things fall where it killed them.
+        let due: Vec<Event> = self.coming(s, self.t).cloned().collect();
+        self.next_deed = self.deeds.partition_point(|d| d.0 <= self.t);
+        for e in due {
+            if let Some((dim, _)) = e.place() && let Some(q) = self.queues.get_mut(usize::from(dim)) { q.push_back(e) }
+        }
         for (echo, actor) in s.echoes.iter().zip(&mut self.actors) {
             while let Some((t, event)) = echo.events.get(actor.next) {
                 if *t > self.t { break }
@@ -710,12 +855,13 @@ impl State {
     fn next_tick_loaded(&self, host: &dyn ServerHost) -> bool {
         let Some(s) = &self.session else { return true };
         if self.queues.iter().any(|q| !q.is_empty()) { return false }
-        s.echoes.iter().zip(&self.actors).all(|(echo, actor)| {
+        let ready = |(dim, pos): (u8, [i32; 3])| DIMS.get(usize::from(dim))
+            .is_none_or(|d| host.level(d).is_some_and(|l| l.is_loaded(host, pos))) && !self.undo.waits(chunk_of(dim, pos));
+        self.coming(s, self.t + 1).filter_map(Event::place).all(ready) && s.echoes.iter().zip(&self.actors).all(|(echo, actor)| {
             echo.events[actor.next.min(echo.events.len())..].iter()
                 .take_while(|(t, _)| *t <= self.t + 1)
                 .filter_map(|(_, e)| e.place())
-                .all(|(dim, pos)| DIMS.get(usize::from(dim))
-                    .is_none_or(|d| host.level(d).is_some_and(|l| l.is_loaded(host, pos))) && !self.undo.waits(chunk_of(dim, pos)))
+                .all(ready)
         })
     }
 
@@ -725,6 +871,14 @@ impl State {
         let (Some(tickets), Some(s)) = (self.tickets, &self.session) else { return };
         let mut want = self.sticky.clone();
         let from = self.t;
+        let mut lying = Vec::new();
+        for e in self.coming(s, from + AHEAD) {
+            if let Some((d, p)) = e.place() {
+                want.insert(chunk_of(d, p));
+                if matches!(e, Event::Item { .. }) { lying.push(chunk_of(d, p)) }
+            }
+        }
+        self.sticky.extend(lying);
         for (echo, actor) in s.echoes.iter().zip(&self.actors) {
             if from + AHEAD < echo.start || from > echo.end() { continue }
             for (_, e) in echo.events[actor.next.min(echo.events.len())..].iter().take_while(|(t, _)| *t <= from + AHEAD) {
@@ -759,6 +913,7 @@ impl State {
         if self.phase == Phase::Off { return }
         let Some(player) = self.owner else { return };
         self.waited += 1;
+        if FELL.swap(false, Relaxed) && self.playing() { self.player_died(host, player.entity().id()); }
         if pressed & 2 != 0 { self.toggle(host) }
         if pressed & 1 != 0 { self.checkpoint(host, None) }
         if pressed & 4 != 0 && self.playing() { self.ended = true }
@@ -927,6 +1082,8 @@ impl State {
         self.undo.put_back(host, level, dim);
         let t = self.t;
         if self.stale[usize::from(dim)] { return }
+        self.record_loot(host);
+        self.mobs.killer = self.owner.filter(|p| p.level(host) == Some(level)).map(PlayerRef::entity);
         let Some(s) = &mut self.session else { return };
         match self.phase {
             Phase::Play { moving: true } => self.mobs.tick(host, level, dim, s, t, self.run.start),
@@ -949,6 +1106,7 @@ impl State {
             }
             self.act(host, level, dim, &e);
         }
+        self.record_loot(host);
         self.pick_up(host, level, dim);
         if let Some(p) = here { self.look_at_menu(host, p) }
         self.move_bodies(host, level, dim);
@@ -1013,9 +1171,14 @@ impl State {
                 let kind = s.text(*kind).to_owned();
                 if let Some(Tag::Compound(mut nbt)) = take_nbt(&mut In(nbt), 0) {
                     nbt.insert("Motion".into(), doubles(*vel));
-                    summon(host, dim, &kind, *pos, nbt);
+                    if let Some(e) = summon(host, dim, &kind, *pos, nbt) { self.replayed.insert(e.id()); }
                 }
             }
+            // No source: it hurts whoever stands there now, and nobody gets the blame.
+            Event::Blast { pos, radius, .. } => {
+                let _ = level.explode(host, None, *pos, *radius, false, ExplosionInteraction::None, ExplosionSettings::default());
+            }
+            Event::Xp { pos: [x, y, z], amount, .. } => { let _ = level.award_experience(host, *x, *y, *z, *amount); }
             Event::Crystal { pos } => {
                 let near = level.entities_in(host, pos.map(|v| v - 2.0), pos.map(|v| v + 2.0)).unwrap_or_default();
                 for e in near {
@@ -1088,26 +1251,28 @@ impl State {
     #[allow(clippy::too_many_arguments)]
     fn hit(&mut self, host: &mut dyn ServerHost, level: LevelRef, dim: u8, kind: &str, pos: [f64; 3], amount: f32, track: u16) {
         let target = if track != NO_TRACK {
-            self.mobs.struck(track, self.t);
-            self.mobs.entity_of(track, dim)
+            let Some(s) = &self.session else { return };
+            self.mobs.struck(self.mobs.newest(s, track), self.t);
+            self.mobs.entity_of(s, track, dim)
         } else {
             let near = if kind == DRAGON { level.all_entities(host) }
                 else { level.entities_in(host, pos.map(|v| v - 6.0), pos.map(|v| v + 6.0)) };
             near.unwrap_or_default().into_iter()
                 .filter(|e| e.is_alive(host) == Some(true) && e.kind(host).is_some_and(|k| k.id(host) == kind))
                 .filter_map(|e| Some((e, dist2(e.position(host)?, pos))))
-                .min_by(|a, b| a.1.total_cmp(&b.1)).map(|(e, _)| e)
+                .min_by(|a, b| a.1.total_cmp(&b.1)).map(|(e, _)| (e, false))
         };
-        let Some(e) = target else { return };
+        let Some((e, on_path)) = target else { return };
         // The kill is the player's, for the loot and experience only a player's kill gives.
         let me = self.owner.filter(|p| p.level(host) == Some(level)).map(PlayerRef::entity);
         e.set_invulnerable_time(host, 0);
         let body = host.living(e);
         match body.and_then(|b| b.health(host)) {
-            // The last blow took what was left, give or take a rounding.
-            Some(hp) if kind != DRAGON && hp > amount + 0.01 => {
-                if let Some(b) = body { b.set_health(host, hp - amount); }
-                e.broadcast_event(host, 2);
+            // The last blow took what was left, give or take a rounding. A mob on its path dies when the path ends.
+            Some(hp) if kind != DRAGON && (on_path || hp > amount + 0.01) => {
+                // A scratch for the red flash and the cry, by nobody it could go after.
+                e.hurt(host, "minecraft:player_attack", 0.001, None, None);
+                if let Some(b) = body { b.set_health(host, if on_path { (hp - amount).max(hp.min(1.0)) } else { hp - amount }); }
             }
             Some(_) if kind != DRAGON => { e.hurt(host, "minecraft:player_attack", 100_000.0, None, me); }
             _ => { e.hurt(host, "minecraft:player_attack", amount, None, me); }
@@ -1247,10 +1412,13 @@ impl State {
             },
             "undo" => {
                 if !self.playing() { return say(host, player, "Wait for the run to start.") }
-                let Some(gone) = self.session.as_mut().and_then(|s| s.echoes.pop()) else { return say(host, player, "There is no copy to remove.") };
+                let Some(gone) = self.session.as_mut().and_then(|s| {
+                    let n = s.echoes.last()?.number;
+                    s.remove(n).then_some(n)
+                }) else { return say(host, player, "There is no copy to remove.") };
                 self.save(host, &[Record::Undo]);
                 if let Some(s) = &mut self.session { self.mobs.forget_run(s) }
-                say(host, player, format!("Removed copy {}. Starting over without this run.", gone.number));
+                say(host, player, format!("Removed copy {}. Starting over without this run.", gone));
                 self.clear_bodies(host);
                 self.restart(host);
             }
